@@ -25,6 +25,106 @@
 
 [Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
 
+## Entering a missed bill in Billing & POS
+
+Both `POST /api/v1/billing/cart/checkout` and `POST /api/v1/billing/invoices`
+accept an optional `invoiceDate` calendar date (`YYYY-MM-DD`). Omit it to bill
+now. For example, when entering yesterday's missed cash bill on 24 November:
+
+```json
+{
+  "invoiceDate": "2026-11-23",
+  "paymentMode": "CASH"
+}
+```
+
+This checkout payload creates a bill dated 23 November, with an invoice number
+such as `INV-20261123-001`. The checkout response includes `invoice.invoiceDate`
+and `invoice.createdAt`. Invoice date filters, sales summaries and exports use
+the selected bill date. Checkout payment dates, payment numbers and customer
+ledger entries also use that date, so entering a missed sale and its payment
+contributes to that day's sales and collections. Creation time and inventory
+movement recording time retain the actual entry time. Later ledger balances are
+adjusted when entering a past transaction; current customer balances remain
+consistent. Use `CREDIT` for an unpaid past sale and record any later collection
+separately through the payment endpoint using its actual payment date.
+The invoice, checkout payments, dated ledger changes, and cart clearing are
+committed together; a failed checkout rolls them back together.
+Invalid dates and dates after today in `Asia/Kolkata` return HTTP 400. There is
+no database migration required; the existing invoice date field is used.
+
+Frontend integration (the frontend source is maintained separately): place a
+**Bill date** control above cart items, visible even when the cart is empty.
+Offer **Today**, **Yesterday**, and **Custom date** shortcuts. Use a labelled
+`<input type="date">` for custom input, with `max` set to today's Indian calendar
+date. Compute yesterday using calendar arithmetic, including month/year changes.
+Show the complete chosen date beside each shortcut. Keep the selection while
+adding products or changing customers; send it as `invoiceDate` at checkout.
+Reset to Today after successful checkout or clearing the cart.
+
+For past dates, show the inline helper: “Adding a missed bill for 23 Nov 2026.
+Checkout payments will also be recorded for this date.” Repeat the selected date
+in the checkout confirmation and receipt; show “Recorded on” separately when needed.
+Payment lists and receipts must display `paymentDate`, ledger views must display
+`entryDate`, and invoice views must display `invoiceDate`. Use `createdAt` only
+for the actual entry timestamp. Previously saved payments are not automatically
+redated, since they can include genuine later collections.
+Associate validation errors with the date input, keep keyboard focus visible,
+and announce selection/error changes to screen readers. Do not compute the
+input value with `toISOString()` on local midnight, which can change the date
+in India. This backend repository does not contain the Billing & POS UI.
+
+## Customer dues in receipts and day closing
+
+`GET /api/v1/billing/day-closing?date=2026-11-24` returns the billing summary
+plus `customerWiseSales` and `customerTotals`. It also accepts `dateFrom` and
+`dateTo` for a range, and defaults to today in `Asia/Kolkata`. Read all report
+sections from this response so they share the same database snapshot.
+
+Each customer row includes `customerId`, `customerName`, `customerCode`,
+`invoiceCount`, `totalBilled`, `cash`, `upi`, `card`, `bank`, `totalCollected`,
+`creditSales`, `oldBalance`, `newBalance`, and `adjustments`.
+
+- `oldBalance`: full account balance before the selected period.
+- `newBalance`: full account balance at the end of that period.
+- `creditSales`: unpaid portion of this period's invoices as of period end.
+- `adjustments`: signed non-sale/non-collection account movements, when present.
+- `customerTotals`: sums of the displayed customer rows, including payment-only
+  customers; these are not a company-wide outstanding total.
+
+Balances include carried dues even if there was no ledger row before the day.
+Subsequent transactions are excluded from historical opening and closing dues.
+Walk-in invoices stay separate even when their names match.
+
+For the screenshot example, a fully paid ₹300 invoice with ₹1,870 previous due
+must show:
+
+| Customer | Billed | Collected | Old Balance | New Balance |
+| -------- | -----: | --------: | ----------: | ----------: |
+| deva     |   ₹300 |      ₹300 |      ₹1,870 |      ₹1,870 |
+
+The relationship is `newBalance = oldBalance + totalBilled - totalCollected + adjustments`.
+Collecting ₹2,170 instead would clear both the current bill and previous due,
+giving a new balance of ₹0.
+
+Checkout now also returns `customerBalance` for registered customers (null for
+walk-ins): `previousOutstanding`, `currentInvoiceAmount`, `paidForCurrentInvoice`,
+`paidTowardPrevious`, `totalReceived`, `remainingOutstanding`, and `effectiveDate`.
+Use these values for the receipt's account summary. The invoice's `balanceDue`
+describes only that invoice and can be zero while the customer still owes money.
+
+Frontend integration: load the day-closing endpoint when opening or refreshing
+the report. Map the two balance columns directly to `oldBalance` and `newBalance`.
+Use labels **Opening due** and **Closing due**, with helpers “Before this period”
+and “After bills and collections”. Keep the customer's old due visible when a
+new bill is paid. Show actual zero balances as ₹0; use “Credit” for negative
+account balances. Show an Adjustments column only when any row has adjustments.
+Use the server totals and the same response for printing. Display loading or
+an error/retry state instead of substituting missing balances with zero.
+On the receipt, show **Previous due**, **This bill**, **Received**, and
+**Remaining account due** together. A Paid invoice badge refers to the current
+bill; show “Account cleared” only when the full account due is zero.
+
 ## Project setup
 
 ```bash

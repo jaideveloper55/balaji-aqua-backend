@@ -61,9 +61,18 @@ export class EventOrdersService {
     }
 
     let subtotal = 0;
-    const itemsData = dto.items.map((item) => {
+    const itemsData = await Promise.all(dto.items.map(async (item) => {
       const product = productMap.get(item.productId)!;
-      const lineTotal = item.quantity * item.unitPrice;
+      // Resolve customer pricing on the server so event orders use the same
+      // active special price as POS. The billing lookup falls back to basePrice.
+      const unitPrice = dto.customerId
+        ? await this.billing.getCustomerPrice(
+            dto.customerId,
+            item.productId,
+            companyId,
+          )
+        : item.unitPrice;
+      const lineTotal = item.quantity * unitPrice;
       subtotal += lineTotal;
       return {
         productId: item.productId,
@@ -71,11 +80,11 @@ export class EventOrdersService {
         sku: product.sku,
         unit: product.unit,
         quantity: item.quantity,
-        unitPrice: item.unitPrice,
+        unitPrice,
         lineTotal,
         companyId,
       };
-    });
+    }));
     const discount = dto.discount ?? 0;
     const taxableAmount = subtotal - discount;
 

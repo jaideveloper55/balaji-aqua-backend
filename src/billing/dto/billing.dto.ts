@@ -11,6 +11,7 @@ import {
   Min,
   ArrayMinSize,
   IsIn,
+  Matches,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -44,6 +45,24 @@ export class CreateInvoiceItemDto {
 }
 
 export class CreateInvoiceDto {
+  @ApiPropertyOptional({
+    description:
+      'Bill date (YYYY-MM-DD). Defaults to now. Use a past date for a missed bill. ' +
+      'Future dates are not allowed (Asia/Kolkata). Creation time is retained separately.',
+    type: String,
+    format: 'date',
+    example: '2026-11-23',
+  })
+  @IsOptional()
+  @IsDateString(
+    { strict: true },
+    { message: 'Please choose a valid bill date.' },
+  )
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'Please enter the bill date in YYYY-MM-DD format.',
+  })
+  invoiceDate?: string;
+
   @ApiPropertyOptional({
     description: 'Customer ID (optional for walk-in payments)',
   })
@@ -125,7 +144,6 @@ export class UpdateInvoiceDto {
 // Record payment
 
 export class CreatePaymentDto {
-  
   @ApiPropertyOptional({
     description: 'Customer ID (optional for walk-in payments)',
   })

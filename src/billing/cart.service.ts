@@ -15,7 +15,21 @@ import {
 
 import { BillingService } from './billing.service';
 
-import { InvoiceType, InvoiceStatus, PaymentMode } from '@prisma/client';
+import {
+  InvoiceType,
+  InvoiceStatus,
+  PaymentMode,
+  Prisma,
+} from '@prisma/client';
+import { resolveInvoiceDate } from './invoice-date';
+import {
+  formatBillingDate,
+  resolveBillingDateRange,
+} from './billing-date-range';
+import {
+  createDatedLedgerEntry,
+  getCustomerBalanceAt,
+} from './customer-ledger';
 
 @Injectable()
 export class CartService {
@@ -65,14 +79,16 @@ export class CartService {
 
   // HELPER: Generate Payment Number
 
-  private async generatePaymentNumber(companyId: string): Promise<string> {
-    const today = new Date();
-
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
+  private async generatePaymentNumber(
+    companyId: string,
+    paymentDate = new Date(),
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<string> {
+    const dateStr = paymentDate.toISOString().slice(0, 10).replace(/-/g, '');
 
     const prefix = `PAY-${dateStr}-`;
 
-    const last = await this.prisma.payment.findFirst({
+    const last = await client.payment.findFirst({
       where: { companyId, paymentNumber: { startsWith: prefix } },
 
       orderBy: { paymentNumber: 'desc' },
@@ -93,8 +109,12 @@ export class CartService {
 
   // HELPER: Get or Create Cart
 
-  private async getOrCreateCart(userId: string, companyId: string) {
-    let cart = await this.prisma.cart.findUnique({
+  private async getOrCreateCart(
+    userId: string,
+    companyId: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
+    let cart = await client.cart.findUnique({
       where: { userId_companyId: { userId, companyId } },
 
       include: {
@@ -135,7 +155,7 @@ export class CartService {
     });
 
     if (!cart) {
-      cart = await this.prisma.cart.create({
+      cart = await client.cart.create({
         data: { userId, companyId },
 
         include: {
@@ -537,13 +557,18 @@ export class CartService {
 
   // CLEAR CART
 
-  async clearCart(userId: string, companyId: string) {
-    const cart = await this.getOrCreateCart(userId, companyId);
+  async clearCart(
+    userId: string,
+    companyId: string,
+    externalTx?: Prisma.TransactionClient,
+  ) {
+    const client = externalTx ?? this.prisma;
+    const cart = await this.getOrCreateCart(userId, companyId, client);
 
-    await this.prisma.$transaction([
-      this.prisma.cartItem.deleteMany({ where: { cartId: cart.id } }),
+    const clear = async (tx: Prisma.TransactionClient) => {
+      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
 
-      this.prisma.cart.update({
+      await tx.cart.update({
         where: { id: cart.id },
 
         data: {
@@ -571,8 +596,10 @@ export class CartService {
 
           totalAmount: 0,
         },
-      }),
-    ]);
+      });
+    };
+    if (externalTx) await clear(externalTx);
+    else await this.prisma.$transaction(clear);
 
     return { message: 'Cart cleared', itemCount: 0 };
   }
@@ -580,6 +607,9 @@ export class CartService {
   // CHECKOUT
 
   async checkout(dto: CheckoutCartDto, userId: string, companyId: string) {
+    // Reject invalid dates before creating or changing any cart/invoice records.
+    resolveInvoiceDate(dto.invoiceDate);
+
     const cart = await this.getOrCreateCart(userId, companyId);
 
     if (cart.items.length === 0) {
@@ -616,441 +646,543 @@ export class CartService {
       }
     }
 
-    // Build invoice DTO
+    // Keep the invoice, collections, ledger changes and cart clear atomic.
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        // Build invoice DTO
 
-    const createInvoiceDto = {
-      invoiceType: cart.invoiceType,
+        const createInvoiceDto = {
+          invoiceDate: dto.invoiceDate,
 
-      customerId: cart.customerId ?? undefined,
+          invoiceType: cart.invoiceType,
 
-      walkInName: cart.walkInName ?? undefined,
+          customerId: cart.customerId ?? undefined,
 
-      walkInPhone: cart.walkInPhone ?? undefined,
+          walkInName: cart.walkInName ?? undefined,
 
-      gstEnabled: cart.gstEnabled,
+          walkInPhone: cart.walkInPhone ?? undefined,
 
-      gstRate: cart.gstRate,
+          gstEnabled: cart.gstEnabled,
 
-      notes: cart.notes ?? undefined,
-
-      dueDate: dto.dueDate,
-
-      items: cart.items.map((item) => ({
-        productId: item.productId,
-
-        quantity: item.quantity,
-
-        unitPrice: item.unitPrice,
-
-        discount: 0,
-      })),
-    };
-
-    // Create the invoice
-
-    const invoice = await this.billingService.createInvoice(
-      createInvoiceDto,
-
-      companyId,
-
-      userId,
-    );
-
-    // Apply cart-level discount
-
-    if (cart.discount > 0) {
-      await this.prisma.invoice.update({
-        where: { id: invoice.id },
-
-        data: {
-          totalAmount: { decrement: cart.discount },
-
-          balanceDue: { decrement: cart.discount },
-
-          subtotal: { decrement: cart.discount },
+          gstRate: cart.gstRate,
 
           notes: cart.notes ?? undefined,
-        },
-      });
 
-      if (cart.customerId) {
-        await this.prisma.customer.update({
-          where: { id: cart.customerId },
+          dueDate: dto.dueDate,
 
-          data: { outstandingBalance: { decrement: cart.discount } },
-        });
-      }
-    }
+          items: cart.items.map((item) => ({
+            productId: item.productId,
 
-    // Final amount after discount
+            quantity: item.quantity,
 
-    const finalAmount = parseFloat(
-      (invoice.totalAmount - (cart.discount || 0)).toFixed(2),
-    );
+            unitPrice: item.unitPrice,
 
-    // Build the list of real-money splits to record
+            discount: 0,
+          })),
+        };
 
-    type Split = { mode: PaymentMode; amount: number; referenceId?: string };
+        // Create the invoice
 
-    let splits: Split[] = [];
+        const invoice = await this.billingService.createInvoice(
+          createInvoiceDto,
 
-    if (dto.payments && dto.payments.length > 0) {
-      splits = dto.payments
+          companyId,
 
-        .filter((p) => p.amount > 0 && p.mode !== PaymentMode.CREDIT)
+          userId,
 
-        .map((p) => ({
-          mode: (p.mode as string) === 'CARD' ? PaymentMode.CASH : p.mode,
+          tx,
+        );
 
-          amount: parseFloat(p.amount.toFixed(2)),
-
-          referenceId: p.referenceId,
-        }));
-    } else {
-      // Single-payment fast path (unchanged behavior)
-
-      const paymentModeStr = dto.paymentMode?.toUpperCase();
-
-      const isCreditSale = paymentModeStr === 'CREDIT' || !paymentModeStr;
-
-      if (!isCreditSale) {
-        const requestedAmount = dto.amountPaid ?? finalAmount;
-
-        const actualPaidNow = Math.min(requestedAmount, finalAmount);
-
-        if (actualPaidNow > 0) {
-          splits = [
-            {
-              mode:
-                paymentModeStr === 'CARD'
-                  ? PaymentMode.CASH
-                  : (paymentModeStr as PaymentMode),
-
-              amount: parseFloat(actualPaidNow.toFixed(2)),
-
-              referenceId: dto.referenceId,
-            },
-          ];
+        // A missed checkout records the sale and its collections on the chosen day.
+        const paymentDate = invoice.invoiceDate;
+        const balanceCutoff = resolveBillingDateRange({
+          date: formatBillingDate(paymentDate),
+        }).end;
+        let previousOutstanding = 0;
+        if (cart.customerId) {
+          // createInvoice has already locked and debited this customer. Remove
+          // this bill from the dated account balance to recover the previous due.
+          const customer = await tx.customer.findUniqueOrThrow({
+            where: { id: cart.customerId },
+            select: { outstandingBalance: true },
+          });
+          const balanceWithInvoice = await getCustomerBalanceAt(
+            tx,
+            companyId,
+            cart.customerId,
+            balanceCutoff,
+            customer.outstandingBalance,
+          );
+          previousOutstanding = Number(
+            (balanceWithInvoice - invoice.totalAmount).toFixed(2),
+          );
         }
-      }
-    }
 
-    // Total being paid right now across all splits
+        // Apply cart-level discount
 
-    const paidNow = parseFloat(
-      splits.reduce((s, p) => s + p.amount, 0).toFixed(2),
-    );
+        if (cart.discount > 0) {
+          await tx.invoice.update({
+            where: { id: invoice.id },
 
-    // Guard: cannot pay more than the invoice total
-
-    if (paidNow > finalAmount + 0.01) {
-      throw new BadRequestException(
-        `Total paid (₹${paidNow}) exceeds invoice amount (₹${finalAmount}).`,
-      );
-    }
-
-    const newBalance = parseFloat((finalAmount - paidNow).toFixed(2));
-
-    const isFullyPaid = newBalance <= 0.01;
-
-    const isPartialPayment = paidNow > 0 && !isFullyPaid;
-
-    let finalStatus: InvoiceStatus = invoice.status;
-
-    let finalPaidAmount = 0;
-
-    let finalBalanceDue = finalAmount;
-
-    if (splits.length > 0) {
-      // Pre-generate sequential payment numbers (one per split) up front.
-
-      // Doing it before the txn keeps the numbering helper simple.
-
-      const baseNumber = await this.generatePaymentNumber(companyId);
-
-      // baseNumber looks like PAY-YYYYMMDD-NNN; derive sequential suffixes
-
-      const prefix = baseNumber.slice(0, baseNumber.lastIndexOf('-') + 1);
-
-      const startSerial = parseInt(
-        baseNumber.slice(baseNumber.lastIndexOf('-') + 1),
-
-        10,
-      );
-
-      await this.prisma.$transaction(async (tx) => {
-        let runningBalance: number | null = null;
-
-        for (let i = 0; i < splits.length; i++) {
-          const split = splits[i];
-
-          const paymentNumber =
-            prefix + String(startSerial + i).padStart(3, '0');
-
-          await tx.payment.create({
             data: {
-              paymentNumber,
+              totalAmount: { decrement: cart.discount },
 
-              customerId: cart.customerId ?? null,
+              balanceDue: { decrement: cart.discount },
 
-              walkInName: cart.walkInName ?? null,
+              subtotal: { decrement: cart.discount },
 
-              walkInPhone: cart.walkInPhone ?? null,
-
-              invoiceId: invoice.id,
-
-              companyId,
-
-              createdById: userId,
-
-              amount: split.amount,
-
-              paymentMode: split.mode,
-
-              referenceId: split.referenceId ?? null,
-
-              paymentDate: new Date(),
+              notes: cart.notes ?? undefined,
             },
           });
 
-          // Ledger + outstanding only for non-walk-in (real customers)
-
           if (cart.customerId) {
-            await tx.customer.update({
+            const customer = await tx.customer.update({
               where: { id: cart.customerId },
 
-              data: { outstandingBalance: { decrement: split.amount } },
-            });
-
-            const updated = await tx.customer.findUnique({
-              where: { id: cart.customerId },
+              data: { outstandingBalance: { decrement: cart.discount } },
 
               select: { outstandingBalance: true },
             });
 
-            runningBalance = updated!.outstandingBalance;
-
-            await tx.customerLedger.create({
-              data: {
-                customerId: cart.customerId,
-
+            await createDatedLedgerEntry(
+              tx,
+              {
                 companyId,
-
-                entryType: 'PAYMENT',
-
-                paymentMode: split.mode,
-
-                referenceNo: paymentNumber,
-
-                description:
-                  splits.length > 1
-                    ? `Split payment (${split.mode}) against ${invoice.invoiceNumber}`
-                    : isPartialPayment
-                      ? `Partial payment against ${invoice.invoiceNumber}`
-                      : `Payment against ${invoice.invoiceNumber}`,
-
+                customerId: cart.customerId,
+                entryType: 'CREDIT_NOTE',
+                referenceNo: invoice.invoiceNumber,
+                description: `Cart discount against ${invoice.invoiceNumber}`,
                 debitAmount: 0,
-
-                creditAmount: split.amount,
-
-                balance: runningBalance,
-
-                entryDate: new Date(),
+                creditAmount: cart.discount,
+                entryDate: paymentDate,
               },
-            });
+              customer.outstandingBalance,
+            );
           }
         }
 
-        // Update invoice once with the summed totals
+        // Final amount after discount
 
-        await tx.invoice.update({
-          where: { id: invoice.id },
-
-          data: {
-            paidAmount: paidNow,
-
-            balanceDue: newBalance,
-
-            status: isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
-          },
-        });
-      });
-
-      finalStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL;
-
-      finalPaidAmount = paidNow;
-
-      finalBalanceDue = newBalance;
-    }
-
-    // Extra payment toward previous outstanding invoices.
-    // Allocate the amount to unpaid invoices, oldest first, so invoice balances
-    // and payment history remain consistent.
-    // Extra payment toward previous outstanding.
-    // 1) Allocate to unpaid old invoices, oldest first.
-    // 2) Whatever is left reduces the opening balance (no invoice attached).
-    if (
-      dto.extraPayment !== undefined &&
-      dto.extraPayment > 0 &&
-      cart.customerId
-    ) {
-      const extraAmount = Number(dto.extraPayment.toFixed(2));
-      const extraMode: PaymentMode = splits[0]?.mode ?? PaymentMode.CASH;
-
-      await this.prisma.$transaction(async (tx) => {
-        const customerNow = await tx.customer.findUniqueOrThrow({
-          where: { id: cart.customerId! },
-          select: { outstandingBalance: true },
-        });
-
-        // Customer balance right now includes the unpaid part of the NEW bill.
-        // Remove it to get what the customer owed BEFORE this bill.
-        const previousOutstanding = Number(
-          (customerNow.outstandingBalance - finalBalanceDue).toFixed(2),
+        const finalAmount = parseFloat(
+          (invoice.totalAmount - (cart.discount || 0)).toFixed(2),
         );
 
-        if (extraAmount > previousOutstanding + 0.01) {
+        // Build the list of real-money splits to record
+
+        type Split = {
+          mode: PaymentMode;
+          amount: number;
+          referenceId?: string;
+        };
+
+        let splits: Split[] = [];
+
+        if (dto.payments && dto.payments.length > 0) {
+          splits = dto.payments
+
+            .filter((p) => p.amount > 0 && p.mode !== PaymentMode.CREDIT)
+
+            .map((p) => ({
+              mode: (p.mode as string) === 'CARD' ? PaymentMode.CASH : p.mode,
+
+              amount: parseFloat(p.amount.toFixed(2)),
+
+              referenceId: p.referenceId,
+            }));
+        } else {
+          // Single-payment fast path (unchanged behavior)
+
+          const paymentModeStr = dto.paymentMode?.toUpperCase();
+
+          const isCreditSale = paymentModeStr === 'CREDIT' || !paymentModeStr;
+
+          if (!isCreditSale) {
+            const requestedAmount = dto.amountPaid ?? finalAmount;
+
+            const actualPaidNow = Math.min(requestedAmount, finalAmount);
+
+            if (actualPaidNow > 0) {
+              splits = [
+                {
+                  mode:
+                    paymentModeStr === 'CARD'
+                      ? PaymentMode.CASH
+                      : (paymentModeStr as PaymentMode),
+
+                  amount: parseFloat(actualPaidNow.toFixed(2)),
+
+                  referenceId: dto.referenceId,
+                },
+              ];
+            }
+          }
+        }
+
+        // Total being paid right now across all splits
+
+        const paidNow = parseFloat(
+          splits.reduce((s, p) => s + p.amount, 0).toFixed(2),
+        );
+
+        // Guard: cannot pay more than the invoice total
+
+        if (paidNow > finalAmount + 0.01) {
           throw new BadRequestException(
-            `Extra payment ₹${extraAmount} exceeds previous outstanding ₹${Math.max(0, previousOutstanding)}.`,
+            `Total paid (₹${paidNow}) exceeds invoice amount (₹${finalAmount}).`,
           );
         }
 
-        const unpaidInvoices = await tx.invoice.findMany({
-          where: {
+        const newBalance = parseFloat((finalAmount - paidNow).toFixed(2));
+
+        const isFullyPaid = newBalance <= 0.01;
+
+        const isPartialPayment = paidNow > 0 && !isFullyPaid;
+
+        let finalStatus: InvoiceStatus = invoice.status;
+
+        let finalPaidAmount = 0;
+
+        let finalBalanceDue = finalAmount;
+
+        if (splits.length > 0) {
+          // Generate sequential payment numbers using this transaction's writes.
+
+          const baseNumber = await this.generatePaymentNumber(
             companyId,
-            customerId: cart.customerId!,
-            status: { in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL] },
-            balanceDue: { gt: 0 },
-            id: { not: invoice.id },
-          },
-          orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }],
-        });
-
-        const firstPaymentNumber = await this.generatePaymentNumber(companyId);
-        const lastDash = firstPaymentNumber.lastIndexOf('-');
-        const paymentPrefix = firstPaymentNumber.slice(0, lastDash + 1);
-        let nextSerial =
-          Number.parseInt(firstPaymentNumber.slice(lastDash + 1), 10) || 1;
-        let remaining = extraAmount;
-
-        // Step 1: old invoices, oldest first
-        for (const oldInvoice of unpaidInvoices) {
-          if (remaining <= 0.001) break;
-
-          const oldBalance = Number(oldInvoice.balanceDue);
-          const allocatedAmount = Number(
-            Math.min(remaining, oldBalance).toFixed(2),
-          );
-          if (allocatedAmount <= 0) continue;
-
-          const newPaidAmount = Number(
-            (Number(oldInvoice.paidAmount) + allocatedAmount).toFixed(2),
-          );
-          const newBalanceDue = Number(
-            Math.max(0, oldBalance - allocatedAmount).toFixed(2),
+            paymentDate,
+            tx,
           );
 
-          await tx.payment.create({
-            data: {
-              paymentNumber:
-                paymentPrefix + String(nextSerial++).padStart(3, '0'),
-              customerId: cart.customerId!,
-              invoiceId: oldInvoice.id,
-              companyId,
-              createdById: userId,
-              amount: allocatedAmount,
-              paymentMode: extraMode,
-              referenceId: dto.referenceId ?? null,
-              notes: `Extra payment allocated to ${oldInvoice.invoiceNumber}`,
-              paymentDate: new Date(),
-            },
-          });
+          // baseNumber looks like PAY-YYYYMMDD-NNN; derive sequential suffixes
+
+          const prefix = baseNumber.slice(0, baseNumber.lastIndexOf('-') + 1);
+
+          const startSerial = parseInt(
+            baseNumber.slice(baseNumber.lastIndexOf('-') + 1),
+
+            10,
+          );
+
+          let runningBalance: number | null = null;
+
+          for (let i = 0; i < splits.length; i++) {
+            const split = splits[i];
+
+            const paymentNumber =
+              prefix + String(startSerial + i).padStart(3, '0');
+
+            await tx.payment.create({
+              data: {
+                paymentNumber,
+
+                customerId: cart.customerId ?? null,
+
+                walkInName: cart.walkInName ?? null,
+
+                walkInPhone: cart.walkInPhone ?? null,
+
+                invoiceId: invoice.id,
+
+                companyId,
+
+                createdById: userId,
+
+                amount: split.amount,
+
+                paymentMode: split.mode,
+
+                referenceId: split.referenceId ?? null,
+
+                paymentDate,
+              },
+            });
+
+            // Ledger + outstanding only for non-walk-in (real customers)
+
+            if (cart.customerId) {
+              await tx.customer.update({
+                where: { id: cart.customerId },
+
+                data: { outstandingBalance: { decrement: split.amount } },
+              });
+
+              const updated = await tx.customer.findUnique({
+                where: { id: cart.customerId },
+
+                select: { outstandingBalance: true },
+              });
+
+              runningBalance = updated!.outstandingBalance;
+
+              await createDatedLedgerEntry(
+                tx,
+                {
+                  customerId: cart.customerId,
+
+                  companyId,
+
+                  entryType: 'PAYMENT',
+
+                  paymentMode: split.mode,
+
+                  referenceNo: paymentNumber,
+
+                  description:
+                    splits.length > 1
+                      ? `Split payment (${split.mode}) against ${invoice.invoiceNumber}`
+                      : isPartialPayment
+                        ? `Partial payment against ${invoice.invoiceNumber}`
+                        : `Payment against ${invoice.invoiceNumber}`,
+
+                  debitAmount: 0,
+
+                  creditAmount: split.amount,
+
+                  entryDate: paymentDate,
+                },
+                runningBalance,
+              );
+            }
+          }
+
+          // Update invoice once with the summed totals
 
           await tx.invoice.update({
-            where: { id: oldInvoice.id },
+            where: { id: invoice.id },
+
             data: {
-              paidAmount: newPaidAmount,
-              balanceDue: newBalanceDue,
-              status:
-                newBalanceDue <= 0.01
-                  ? InvoiceStatus.PAID
-                  : InvoiceStatus.PARTIAL,
+              paidAmount: paidNow,
+
+              balanceDue: newBalance,
+
+              status: isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
             },
           });
 
-          remaining = Number((remaining - allocatedAmount).toFixed(2));
+          finalStatus = isFullyPaid
+            ? InvoiceStatus.PAID
+            : InvoiceStatus.PARTIAL;
+
+          finalPaidAmount = paidNow;
+
+          finalBalanceDue = newBalance;
         }
 
-        // Step 2: leftover goes against the opening balance (no invoice)
-        if (remaining > 0.01) {
-          await tx.payment.create({
-            data: {
-              paymentNumber:
-                paymentPrefix + String(nextSerial++).padStart(3, '0'),
-              customerId: cart.customerId!,
-              invoiceId: null,
-              companyId,
-              createdById: userId,
-              amount: remaining,
-              paymentMode: extraMode,
-              referenceId: dto.referenceId ?? null,
-              notes: 'Extra payment against opening balance',
-              paymentDate: new Date(),
-            },
+        // Extra payment toward previous outstanding invoices.
+        // Allocate the amount to unpaid invoices, oldest first, so invoice balances
+        // and payment history remain consistent.
+        // Extra payment toward previous outstanding.
+        // 1) Allocate to unpaid old invoices, oldest first.
+        // 2) Whatever is left reduces the opening balance (no invoice attached).
+        if (
+          dto.extraPayment !== undefined &&
+          dto.extraPayment > 0 &&
+          cart.customerId
+        ) {
+          const extraAmount = Number(dto.extraPayment.toFixed(2));
+          const extraMode: PaymentMode = splits[0]?.mode ?? PaymentMode.CASH;
+
+          const customerNow = await tx.customer.findUniqueOrThrow({
+            where: { id: cart.customerId! },
+            select: { outstandingBalance: true },
           });
-        }
 
-        await tx.customer.update({
-          where: { id: cart.customerId! },
-          data: { outstandingBalance: { decrement: extraAmount } },
-        });
-
-        const updatedCustomer = await tx.customer.findUniqueOrThrow({
-          where: { id: cart.customerId! },
-          select: { outstandingBalance: true },
-        });
-
-        await tx.customerLedger.create({
-          data: {
-            customerId: cart.customerId!,
+          // Customer balance right now includes the unpaid part of the NEW bill.
+          // Remove it to get what the customer owed BEFORE this bill.
+          const outstandingOnBillDate = await getCustomerBalanceAt(
+            tx,
             companyId,
-            entryType: 'PAYMENT',
-            paymentMode: extraMode,
-            referenceNo: firstPaymentNumber,
-            description: `Extra payment of ₹${extraAmount} against previous outstanding`,
-            debitAmount: 0,
-            creditAmount: extraAmount,
-            balance: updatedCustomer.outstandingBalance,
-            entryDate: new Date(),
+            cart.customerId!,
+            balanceCutoff,
+            customerNow.outstandingBalance,
+          );
+          const previousOutstanding = Number(
+            (outstandingOnBillDate - finalBalanceDue).toFixed(2),
+          );
+
+          if (extraAmount > previousOutstanding + 0.01) {
+            throw new BadRequestException(
+              `Extra payment ₹${extraAmount} exceeds previous outstanding ₹${Math.max(0, previousOutstanding)}.`,
+            );
+          }
+
+          const unpaidInvoices = await tx.invoice.findMany({
+            where: {
+              companyId,
+              customerId: cart.customerId!,
+              status: { in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL] },
+              balanceDue: { gt: 0 },
+              invoiceDate: { lte: balanceCutoff },
+              id: { not: invoice.id },
+            },
+            orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }],
+          });
+
+          const firstPaymentNumber = await this.generatePaymentNumber(
+            companyId,
+            paymentDate,
+            tx,
+          );
+          const lastDash = firstPaymentNumber.lastIndexOf('-');
+          const paymentPrefix = firstPaymentNumber.slice(0, lastDash + 1);
+          let nextSerial =
+            Number.parseInt(firstPaymentNumber.slice(lastDash + 1), 10) || 1;
+          let remaining = extraAmount;
+
+          // Step 1: old invoices, oldest first
+          for (const oldInvoice of unpaidInvoices) {
+            if (remaining <= 0.001) break;
+
+            const oldBalance = Number(oldInvoice.balanceDue);
+            const allocatedAmount = Number(
+              Math.min(remaining, oldBalance).toFixed(2),
+            );
+            if (allocatedAmount <= 0) continue;
+
+            const newPaidAmount = Number(
+              (Number(oldInvoice.paidAmount) + allocatedAmount).toFixed(2),
+            );
+            const newBalanceDue = Number(
+              Math.max(0, oldBalance - allocatedAmount).toFixed(2),
+            );
+
+            await tx.payment.create({
+              data: {
+                paymentNumber:
+                  paymentPrefix + String(nextSerial++).padStart(3, '0'),
+                customerId: cart.customerId!,
+                invoiceId: oldInvoice.id,
+                companyId,
+                createdById: userId,
+                amount: allocatedAmount,
+                paymentMode: extraMode,
+                referenceId: dto.referenceId ?? null,
+                notes: `Extra payment allocated to ${oldInvoice.invoiceNumber}`,
+                paymentDate,
+              },
+            });
+
+            await tx.invoice.update({
+              where: { id: oldInvoice.id },
+              data: {
+                paidAmount: newPaidAmount,
+                balanceDue: newBalanceDue,
+                status:
+                  newBalanceDue <= 0.01
+                    ? InvoiceStatus.PAID
+                    : InvoiceStatus.PARTIAL,
+              },
+            });
+
+            remaining = Number((remaining - allocatedAmount).toFixed(2));
+          }
+
+          // Step 2: leftover goes against the opening balance (no invoice)
+          if (remaining > 0.01) {
+            await tx.payment.create({
+              data: {
+                paymentNumber:
+                  paymentPrefix + String(nextSerial++).padStart(3, '0'),
+                customerId: cart.customerId!,
+                invoiceId: null,
+                companyId,
+                createdById: userId,
+                amount: remaining,
+                paymentMode: extraMode,
+                referenceId: dto.referenceId ?? null,
+                notes: 'Extra payment against opening balance',
+                paymentDate,
+              },
+            });
+          }
+
+          await tx.customer.update({
+            where: { id: cart.customerId! },
+            data: { outstandingBalance: { decrement: extraAmount } },
+          });
+
+          const updatedCustomer = await tx.customer.findUniqueOrThrow({
+            where: { id: cart.customerId! },
+            select: { outstandingBalance: true },
+          });
+
+          await createDatedLedgerEntry(
+            tx,
+            {
+              customerId: cart.customerId!,
+              companyId,
+              entryType: 'PAYMENT',
+              paymentMode: extraMode,
+              referenceNo: firstPaymentNumber,
+              description: `Extra payment of ₹${extraAmount} against previous outstanding`,
+              debitAmount: 0,
+              creditAmount: extraAmount,
+              entryDate: paymentDate,
+            },
+            updatedCustomer.outstandingBalance,
+          );
+        }
+
+        // Clear the cart only after extra-payment processing succeeds.
+        await this.clearCart(userId, companyId, tx);
+
+        return {
+          message: isPartialPayment
+            ? 'Checkout successful (partial payment recorded)'
+            : 'Checkout successful',
+
+          invoice: {
+            id: invoice.id,
+
+            invoiceNumber: invoice.invoiceNumber,
+
+            invoiceDate: invoice.invoiceDate,
+
+            createdAt: invoice.createdAt,
+
+            totalAmount: finalAmount,
+
+            paidAmount: finalPaidAmount,
+
+            balanceDue: finalBalanceDue,
+
+            status: finalStatus,
           },
-        });
-      });
-    }
 
-    // Clear the cart only after extra-payment processing succeeds.
-    await this.clearCart(userId, companyId);
+          extraPaymentCollected: dto.extraPayment ?? 0,
 
-    return {
-      message: isPartialPayment
-        ? 'Checkout successful (partial payment recorded)'
-        : 'Checkout successful',
-
-      invoice: {
-        id: invoice.id,
-
-        invoiceNumber: invoice.invoiceNumber,
-
-        totalAmount: finalAmount,
-
-        paidAmount: finalPaidAmount,
-
-        balanceDue: finalBalanceDue,
-
-        status: finalStatus,
+          // Receipt account balances must include previous dues, even when the
+          // newly created invoice itself is fully paid and has balanceDue = 0.
+          customerBalance: cart.customerId
+            ? {
+                previousOutstanding,
+                currentInvoiceAmount: finalAmount,
+                paidForCurrentInvoice: paidNow,
+                paidTowardPrevious: dto.extraPayment ?? 0,
+                totalReceived: Number(
+                  (paidNow + (dto.extraPayment ?? 0)).toFixed(2),
+                ),
+                remainingOutstanding: Number(
+                  (
+                    previousOutstanding +
+                    finalBalanceDue -
+                    (dto.extraPayment ?? 0)
+                  ).toFixed(2),
+                ),
+                effectiveDate: paymentDate,
+              }
+            : null,
+        };
       },
+      { timeout: 30000 },
+    );
 
-      extraPaymentCollected: dto.extraPayment ?? 0,
-    };
+    // Read final stock only after the checkout transaction has committed.
+    this.billingService.notifyInvoiceStock(
+      cart.items.map((item) => item.productId),
+      companyId,
+    );
+    return result;
   }
 
   // PRIVATE HELPER: Refresh Cart Totals

@@ -121,11 +121,18 @@ export class CartController {
   @Post('checkout')
   @Roles(Role.ADMIN, Role.STAFF)
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Checkout — convert cart to invoice' })
+  @ApiOperation({
+    summary: 'Checkout — convert cart to invoice',
+    description:
+      'Optionally send invoiceDate (YYYY-MM-DD) to enter a missed bill for yesterday or another past day. ' +
+      'Omit it for today. Checkout payments, payment numbers, and ledger entries use the selected bill date. ' +
+      'Creation time remains the actual recording time.',
+  })
   @ApiResponse({ status: 201, description: 'Invoice created successfully' })
   @ApiResponse({
     status: 400,
-    description: 'Cart empty / No customer / Insufficient stock',
+    description:
+      'Cart empty / No customer / Insufficient stock / Invalid or future bill date',
   })
   async checkout(
     @Body() dto: CheckoutCartDto,

@@ -253,9 +253,15 @@ export class ExpensesService {
     if (!existing) throw new NotFoundException();
 
     // 2. Update the expense record
+    // The edit form sends YYYY-MM-DD, which must be converted for Prisma's
+    // DateTime field just as it is in create(). Keep omitted dates unchanged.
+    const { date, ...fields } = dto;
     const updated = await this.prisma.expense.update({
       where: { id },
-      data: dto,
+      data: {
+        ...fields,
+        ...(date !== undefined ? { date: new Date(date) } : {}),
+      },
     });
 
     // 3. When a recurring-generated expense is marked PAID, advance the
@@ -266,13 +272,6 @@ export class ExpensesService {
     //    also advance its `nextDue` — otherwise it keeps showing "Overdue by 1 day"
     //    even after you've paid it.
     //
-    //    FIELD NAMES (from your actual schema.prisma):
-    //      Expense.recurringId          ← links to its recurring schedule
-    //      RecurringExpense.nextDue     ← next due date (NOT nextDueDate)
-    //      RecurringExpense.frequency   ← RecurringFrequency enum
-    //      RecurringExpense.lastPaidAt  ← add to schema (schema-additions.txt)
-    //      RecurringExpense.lastPaidAmount ← add to schema (schema-additions.txt)
-
     const isNowPaid = dto.status === 'PAID' && existing.status !== 'PAID';
 
     // Only advance the schedule if:
@@ -296,7 +295,7 @@ export class ExpensesService {
           data: {
             nextDue,
             lastPaidAt: new Date(),
-            lastPaidAmount: existing.amount,
+            lastPaidAmount: updated.amount,
           },
         });
       }

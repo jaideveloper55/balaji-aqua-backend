@@ -105,7 +105,8 @@ export class BillingController {
   @ApiOperation({
     summary: 'Create a new invoice',
     description:
-      'Creates invoice with line items. Automatically reduces stock and updates customer outstanding balance.',
+      'Creates invoice with line items. Automatically reduces stock and updates customer outstanding balance. ' +
+      'Optionally send invoiceDate (YYYY-MM-DD) for a missed bill; defaults to now and rejects future dates.',
   })
   @ApiResponse({ status: 201, description: 'Invoice created successfully' })
   @ApiResponse({
@@ -280,6 +281,23 @@ export class BillingController {
     @CurrentCompany() companyId: string,
   ) {
     return this.billingService.getOutstanding(filters, companyId);
+  }
+
+  @Get('day-closing')
+  @Roles(Role.ADMIN, Role.STAFF)
+  @ApiOperation({
+    summary: 'Get day-closing report with customer opening and closing dues',
+    description:
+      'Returns the billing summary plus customerWiseSales and customerTotals. ' +
+      'oldBalance is the account balance before the selected period; newBalance is the balance at period end. ' +
+      'Includes payment-only customers, previous dues, historical payments and carry-forward balances. ' +
+      'Defaults to today in Asia/Kolkata. Supports date or dateFrom/dateTo.',
+  })
+  getDayClosingReport(
+    @Query() filters: DailySummaryFilterDto,
+    @CurrentCompany() companyId: string,
+  ) {
+    return this.billingService.getDayClosingReport(companyId, filters);
   }
 
   @Get('daily-summary')

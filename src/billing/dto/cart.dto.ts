@@ -10,6 +10,7 @@ import {
   ValidateNested,
   Min,
   ValidateIf,
+  Matches,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -18,12 +19,12 @@ import { InvoiceType, PaymentMode } from '@prisma/client';
 export class AddToCartDto {
   @ApiProperty({ description: 'Product ID to add', example: 'clx_product_id' })
   @IsString()
-  productId: string;
+  productId!: string;
 
   @ApiProperty({ description: 'Quantity to add', example: 1 })
   @IsInt()
   @Min(1)
-  quantity: number;
+  quantity!: number;
 
   @ApiPropertyOptional({
     description:
@@ -113,12 +114,12 @@ export class UpdateCartSettingsDto {
 export class PaymentSplitDto {
   @ApiProperty({ enum: PaymentMode, example: 'CASH' })
   @IsEnum(PaymentMode)
-  mode: PaymentMode;
+  mode!: PaymentMode;
 
   @ApiProperty({ description: 'Amount paid in this mode', example: 10 })
   @IsNumber()
   @Min(0.01)
-  amount: number;
+  amount!: number;
 
   @ApiPropertyOptional({ description: 'UPI/bank reference for this split' })
   @IsOptional()
@@ -128,6 +129,25 @@ export class PaymentSplitDto {
 
 //  CHECKOUT
 export class CheckoutCartDto {
+  @ApiPropertyOptional({
+    description:
+      'Bill date (YYYY-MM-DD). Defaults to now. Select yesterday or any past date for a missed bill. ' +
+      'Future dates are not allowed (Asia/Kolkata). Checkout payments and ledger entries use this bill date; ' +
+      'createdAt retains the actual recording time.',
+    type: String,
+    format: 'date',
+    example: '2026-11-23',
+  })
+  @IsOptional()
+  @IsDateString(
+    { strict: true },
+    { message: 'Please choose a valid bill date.' },
+  )
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'Please enter the bill date in YYYY-MM-DD format.',
+  })
+  invoiceDate?: string;
+
   @ApiPropertyOptional({
     enum: PaymentMode,
     description:

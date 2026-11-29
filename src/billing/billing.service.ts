@@ -28,6 +28,13 @@ import {
 import { NotificationService } from 'src/notifications/notification.service';
 import { CorrectInvoiceDto } from './dto/update-invoice.dto';
 import { InventoryService } from 'src/inventory/Inventory.service';
+import { resolveInvoiceDate } from './invoice-date';
+import { createDatedLedgerEntry } from './customer-ledger';
+import {
+  formatBillingDate,
+  resolveBillingDateRange,
+} from './billing-date-range';
+import { getDayClosingCustomers } from './day-closing';
 
 interface ProcessedItem {
   productId: string;
@@ -67,9 +74,9 @@ export class BillingService {
   private async generateInvoiceNumber(
     client: Prisma.TransactionClient | PrismaService,
     companyId: string,
+    invoiceDate = new Date(),
   ): Promise<string> {
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
+    const dateStr = invoiceDate.toISOString().slice(0, 10).replace(/-/g, '');
     const prefix = `INV-${dateStr}-`;
 
     const last = await client.invoice.findFirst({
@@ -91,9 +98,9 @@ export class BillingService {
   private async generatePaymentNumber(
     client: Prisma.TransactionClient | PrismaService,
     companyId: string,
+    paymentDate = new Date(),
   ): Promise<string> {
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
+    const dateStr = paymentDate.toISOString().slice(0, 10).replace(/-/g, '');
     const prefix = `PAY-${dateStr}-`;
 
     const last = await client.payment.findFirst({
@@ -203,33 +210,7 @@ export class BillingService {
     dateFrom?: string;
     dateTo?: string;
   }): { start: Date; end: Date; isRange: boolean } {
-    if (input.dateFrom && input.dateTo) {
-      const start = new Date(input.dateFrom);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(input.dateTo);
-      end.setHours(23, 59, 59, 999);
-      return {
-        start,
-        end,
-        isRange: !this.isSameDay(start, end),
-      };
-    }
-
-    // Single date (legacy / default)
-    const base = input.date ? new Date(input.date) : new Date();
-    const start = new Date(base);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(base);
-    end.setHours(23, 59, 59, 999);
-    return { start, end, isRange: false };
-  }
-
-  private isSameDay(a: Date, b: Date): boolean {
-    return (
-      a.getFullYear() === b.getFullYear() &&
-      a.getMonth() === b.getMonth() &&
-      a.getDate() === b.getDate()
-    );
+    return resolveBillingDateRange(input);
   }
 
   private async getLedgerBalances(
@@ -275,6 +256,9 @@ export class BillingService {
     userId: string,
     externalTx?: Prisma.TransactionClient,
   ) {
+    const invoiceDate = resolveInvoiceDate(dto.invoiceDate);
+    const client = externalTx ?? this.prisma;
+
     if (dto.invoiceType === InvoiceType.WALK_IN && !dto.walkInName) {
       throw new BadRequestException('Walk-in customer name is required');
     }
@@ -284,7 +268,7 @@ export class BillingService {
     }
 
     if (dto.customerId) {
-      const customer = await this.prisma.customer.findFirst({
+      const customer = await client.customer.findFirst({
         where: { id: dto.customerId, companyId },
       });
 
@@ -294,7 +278,7 @@ export class BillingService {
     }
 
     const productIds = dto.items.map((i) => i.productId);
-    const products = await this.prisma.product.findMany({
+    const products = await client.product.findMany({
       where: { id: { in: productIds }, companyId, status: 'ACTIVE' },
     });
 
@@ -312,7 +296,11 @@ export class BillingService {
       this.calculateTotals(dto.items, dto.gstEnabled ?? false, gstRate);
 
     const runInTx = async (tx: Prisma.TransactionClient) => {
-      const invoiceNumber = await this.generateInvoiceNumber(tx, companyId);
+      const invoiceNumber = await this.generateInvoiceNumber(
+        tx,
+        companyId,
+        invoiceDate,
+      );
 
       for (const item of processedItems) {
         const product = productMap.get(item.productId)!;
@@ -326,6 +314,7 @@ export class BillingService {
       const newInvoice = await tx.invoice.create({
         data: {
           invoiceNumber,
+          invoiceDate,
           companyId,
           createdById: userId,
           customerId: dto.customerId ?? null,
@@ -387,8 +376,9 @@ export class BillingService {
           select: { outstandingBalance: true },
         });
 
-        await tx.customerLedger.create({
-          data: {
+        await createDatedLedgerEntry(
+          tx,
+          {
             customerId: dto.customerId,
             companyId,
             entryType: 'INVOICE',
@@ -399,10 +389,10 @@ export class BillingService {
             cgst,
             sgst,
             igst,
-            balance: updatedForLedger!.outstandingBalance,
-            entryDate: new Date(),
+            entryDate: invoiceDate,
           },
-        });
+          updatedForLedger!.outstandingBalance,
+        );
       }
 
       // ─── STOCK: finished goods ───
@@ -454,12 +444,23 @@ export class BillingService {
       ? await runInTx(externalTx)
       : await this.prisma.$transaction(runInTx);
 
-    // Low-stock alerts for finished goods
-    for (const item of processedItems) {
-      void this.checkAndNotifyStock(item.productId, companyId);
+    // External transaction callers notify after their transaction commits.
+    if (!externalTx) {
+      this.notifyInvoiceStock(
+        processedItems.map((item) => item.productId),
+        companyId,
+      );
     }
 
     return invoice;
+  }
+
+  notifyInvoiceStock(productIds: string[], companyId: string): void {
+    for (const productId of productIds) {
+      void this.checkAndNotifyStock(productId, companyId).catch((error) => {
+        this.logger.error(`Failed to check stock for ${productId}`, error);
+      });
+    }
   }
 
   // LIST INVOICES
@@ -801,14 +802,22 @@ export class BillingService {
     }
 
     let paymentNumber = '';
+    const paymentDate = dto.paymentDate
+      ? new Date(dto.paymentDate)
+      : new Date();
+    const customerId = dto.customerId ?? invoice?.customerId ?? null;
 
     await this.prisma.$transaction(async (tx) => {
-      paymentNumber = await this.generatePaymentNumber(tx, companyId);
+      paymentNumber = await this.generatePaymentNumber(
+        tx,
+        companyId,
+        paymentDate,
+      );
 
       await tx.payment.create({
         data: {
           paymentNumber,
-          customerId: dto.customerId ?? null,
+          customerId,
           invoiceId: invoice?.id ?? null,
           companyId,
           createdById: userId,
@@ -816,7 +825,7 @@ export class BillingService {
           paymentMode: dto.paymentMode,
           referenceId: dto.referenceId ?? null,
           notes: dto.notes ?? null,
-          paymentDate: dto.paymentDate ? new Date(dto.paymentDate) : new Date(),
+          paymentDate,
         },
       });
 
@@ -877,18 +886,19 @@ export class BillingService {
       }
 
       // Only registered customers have an outstanding balance and ledger.
-      if (dto.customerId) {
+      if (customerId) {
         const updatedCustomer = await tx.customer.update({
-          where: { id: dto.customerId },
+          where: { id: customerId },
           data: {
             outstandingBalance: { decrement: dto.amount },
           },
           select: { outstandingBalance: true },
         });
 
-        await tx.customerLedger.create({
-          data: {
-            customerId: dto.customerId,
+        await createDatedLedgerEntry(
+          tx,
+          {
+            customerId,
             companyId,
             entryType: 'PAYMENT',
             paymentMode: dto.paymentMode,
@@ -898,10 +908,10 @@ export class BillingService {
               : 'Payment against outstanding balance',
             debitAmount: 0,
             creditAmount: dto.amount,
-            balance: updatedCustomer.outstandingBalance,
-            entryDate: new Date(),
+            entryDate: paymentDate,
           },
-        });
+          updatedCustomer.outstandingBalance,
+        );
       }
     });
 
@@ -954,7 +964,12 @@ export class BillingService {
         include: {
           customer: { select: { id: true, name: true, phone: true } },
           invoice: {
-            select: { id: true, invoiceNumber: true, totalAmount: true },
+            select: {
+              id: true,
+              invoiceNumber: true,
+              invoiceDate: true,
+              totalAmount: true,
+            },
           },
         },
       }),
@@ -1107,6 +1122,7 @@ export class BillingService {
       invoices: {
         where: {
           status: { in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL] },
+          balanceDue: { gt: 0 },
         },
         orderBy: { invoiceDate: 'asc' as const },
         select: {
@@ -1238,7 +1254,11 @@ export class BillingService {
 
   //  DAILY SUMMARY  (now accepts dateFrom/dateTo range)
 
-  async getDailySummary(companyId: string, filters: DailySummaryFilterDto) {
+  async getDailySummary(
+    companyId: string,
+    filters: DailySummaryFilterDto,
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
     const hasDates = !!(filters.date || filters.dateFrom || filters.dateTo);
     const { start, end, isRange } = this.resolveDateRange(filters);
     const dateWhere = hasDates ? { gte: start, lte: end } : undefined;
@@ -1250,7 +1270,7 @@ export class BillingService {
 
     const [invoiceStats, paymentStats, newCustomers, topProducts, creditStats] =
       await Promise.all([
-        this.prisma.invoice.aggregate({
+        client.invoice.aggregate({
           where: {
             companyId,
             ...invoiceDateFilter,
@@ -1259,16 +1279,16 @@ export class BillingService {
           _sum: { totalAmount: true, balanceDue: true },
           _count: true,
         }),
-        this.prisma.payment.groupBy({
+        client.payment.groupBy({
           by: ['paymentMode'],
           where: { companyId, ...paymentDateFilter },
           _sum: { amount: true },
           _count: true,
         }),
-        this.prisma.customer.count({
+        client.customer.count({
           where: { companyId, ...customerDateFilter },
         }),
-        this.prisma.invoiceItem.groupBy({
+        client.invoiceItem.groupBy({
           by: ['productId', 'productName'],
           where: {
             companyId,
@@ -1282,7 +1302,7 @@ export class BillingService {
           take: 5,
         }),
 
-        this.prisma.invoice.aggregate({
+        client.invoice.aggregate({
           where: {
             companyId,
             ...invoiceDateFilter,
@@ -1308,13 +1328,13 @@ export class BillingService {
 
     return {
       period: {
-        from: hasDates ? start.toISOString().slice(0, 10) : null,
-        to: hasDates ? end.toISOString().slice(0, 10) : null,
+        from: hasDates ? formatBillingDate(start) : null,
+        to: hasDates ? formatBillingDate(end) : null,
         isRange,
         allTime: !hasDates,
       },
 
-      date: hasDates ? start.toISOString().slice(0, 10) : null,
+      date: hasDates ? formatBillingDate(start) : null,
       invoices: {
         count: invoiceStats._count,
         totalBilled: invoiceStats._sum.totalAmount ?? 0,
@@ -1332,6 +1352,37 @@ export class BillingService {
         revenue: p._sum.lineTotal ?? 0,
       })),
     };
+  }
+
+  async getDayClosingReport(companyId: string, filters: DailySummaryFilterDto) {
+    const { start, end, from, to } = resolveBillingDateRange(filters);
+    return this.prisma.$transaction(
+      async (tx) => {
+        const [summary, customers] = await Promise.all([
+          this.getDailySummary(companyId, { dateFrom: from, dateTo: to }, tx),
+          getDayClosingCustomers(tx, companyId, start, end),
+        ]);
+        const totals = customers.customerTotals;
+        return {
+          ...summary,
+          invoices: { ...summary.invoices, totalPending: totals.creditSales },
+          payments: {
+            CASH: totals.cash,
+            UPI: totals.upi,
+            CARD: totals.card,
+            BANK_TRANSFER: totals.bank,
+            CREDIT: 0,
+            total: totals.totalCollected,
+          },
+          creditSales: totals.creditSales,
+          ...customers,
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+        timeout: 30000,
+      },
+    );
   }
 
   async deleteInvoice(invoiceId: string, companyId: string, userId: string) {
@@ -1722,10 +1773,10 @@ export class BillingService {
               year: 'numeric',
             }),
             totalSales: summary.invoices.totalBilled,
-            totalDeliveries: summary.invoices.count,
-            pendingDeliveries: summary.creditSalesCount,
+            invoiceCount: summary.invoices.count,
+            unpaidInvoiceCount: summary.creditSalesCount,
             newCustomers: summary.newCustomers,
-            overduePayments: Math.round(summary.creditSales),
+            unpaidAmount: summary.creditSales,
           });
 
           this.logger.log(`✅ Daily report sent for ${company.name}`);

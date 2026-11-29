@@ -95,19 +95,19 @@ export class NotificationService {
     companyName: string;
     date: string;
     totalSales: number;
-    totalDeliveries: number;
-    pendingDeliveries: number;
+    invoiceCount: number;
+    unpaidInvoiceCount: number;
     newCustomers: number;
-    overduePayments: number;
+    unpaidAmount: number;
   }): Promise<void> {
     const {
       companyName,
       date,
       totalSales,
-      totalDeliveries,
-      pendingDeliveries,
+      invoiceCount,
+      unpaidInvoiceCount,
       newCustomers,
-      overduePayments,
+      unpaidAmount,
     } = params;
 
     const message = [
@@ -117,10 +117,10 @@ export class NotificationService {
       `📅 <b>Date:</b> ${date}`,
       ``,
       `💰 <b>Total Sales:</b> ₹${totalSales.toLocaleString('en-IN')}`,
-      `🚚 <b>Deliveries Completed:</b> ${totalDeliveries}`,
-      `⏳ <b>Pending Deliveries:</b> ${pendingDeliveries}`,
+      `🧾 <b>Invoices:</b> ${invoiceCount}`,
+      `⏳ <b>Unpaid Invoices:</b> ${unpaidInvoiceCount}`,
       `👤 <b>New Customers:</b> ${newCustomers}`,
-      `💸 <b>Overdue Payments:</b> ${overduePayments}`,
+      `💸 <b>Unpaid Balance:</b> ₹${unpaidAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
       ``,
       `🕐 ${this.getIndiaTime()}`,
     ].join('\n');

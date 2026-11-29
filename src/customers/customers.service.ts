@@ -492,7 +492,7 @@ export class CustomersService {
     const [entries, totals] = await Promise.all([
       this.prisma.customerLedger.findMany({
         where,
-        orderBy: { entryDate: 'desc' },
+        orderBy: [{ entryDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         skip: (page - 1) * limit,
         take: limit,
       }),
@@ -554,7 +554,7 @@ export class CustomersService {
     return this.prisma.$transaction(async (tx) => {
       const lastEntry = await tx.customerLedger.findFirst({
         where: { customerId, companyId },
-        orderBy: { entryDate: 'desc' },
+        orderBy: [{ entryDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         select: { balance: true },
       });
 
@@ -613,7 +613,7 @@ export class CustomersService {
 
     const entries = await this.prisma.customerLedger.findMany({
       where,
-      orderBy: { entryDate: 'desc' },
+      orderBy: [{ entryDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     });
 
     return {
