@@ -39,6 +39,7 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { CompanyScopeGuard } from 'src/common/guards/company-scope.guard';
 import { CurrentCompany } from 'src/common/guards/current-company.decorator';
 import { CorrectInvoiceDto } from './dto/update-invoice.dto';
+import { UpdatePaymentDto } from './dto/update-payment.dto';
 
 interface JwtUser {
   sub: string;
@@ -234,12 +235,50 @@ export class BillingController {
     return this.billingService.createPayment(dto, companyId, user.sub);
   }
 
+  @Patch('payments/:id')
+  @Roles(Role.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Edit a payment (SUPER_ADMIN only)',
+    description:
+      'Send adjustInvoiceTotal: true to correct a single-receipt sale price together with its payment. Updates invoice lines, GST, paid status, customer dues and ledger atomically. Without this flag only the receipt is corrected.',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Only SUPER_ADMIN can edit payments',
+  })
+  updatePayment(
+    @Param('id') id: string,
+    @Body() dto: UpdatePaymentDto,
+    @CurrentCompany() companyId: string,
+  ) {
+    return this.billingService.updatePayment(id, dto, companyId);
+  }
+
+  @Delete('payments/:id')
+  @Roles(Role.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Delete a payment (SUPER_ADMIN only)',
+    description:
+      'For invoice-linked receipts, deletes the entire sale and all its receipts, restores stock and corrects customer ledger and dues. On-account receipts without an invoice are reversed individually. Event invoices must be deleted from Event Orders.',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Only SUPER_ADMIN can delete payments',
+  })
+  deletePayment(
+    @Param('id') id: string,
+    @CurrentCompany() companyId: string,
+    @CurrentUser() user: JwtUser,
+  ) {
+    return this.billingService.deletePayment(id, companyId, user.sub);
+  }
+
   @Get('payments')
   @Roles(Role.ADMIN, Role.STAFF)
   @ApiOperation({
     summary: "List payments with today's summary",
     description:
-      "Returns paginated payments list + today's Cash/UPI/Bank breakdown (for dashboard cards). Supports paymentMode, customerId, dateFrom and dateTo filters.",
+      "Returns payments newest recorded first (createdAt descending), with a stable ID tie-breaker, plus today's Cash/UPI/Bank breakdown. Date filters and summaries use paymentDate, including backdated bills. Supports paymentMode, customerId, dateFrom and dateTo filters.",
   })
   async findAllPayments(
     @Query() filters: PaymentFilterDto,

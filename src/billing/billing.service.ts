@@ -27,9 +27,13 @@ import {
 } from '@prisma/client';
 import { NotificationService } from 'src/notifications/notification.service';
 import { CorrectInvoiceDto } from './dto/update-invoice.dto';
+import { UpdatePaymentDto } from './dto/update-payment.dto';
 import { InventoryService } from 'src/inventory/Inventory.service';
 import { resolveInvoiceDate } from './invoice-date';
-import { createDatedLedgerEntry } from './customer-ledger';
+import {
+  createDatedLedgerEntry,
+  rebuildCustomerLedger,
+} from './customer-ledger';
 import {
   formatBillingDate,
   resolveBillingDateRange,
@@ -921,6 +925,434 @@ export class BillingService {
     };
   }
 
+  updatePayment(id: string, dto: UpdatePaymentDto, companyId: string) {
+    return this.mutatePayment(id, companyId, dto);
+  }
+
+  async deletePayment(id: string, companyId: string, userId: string) {
+    const payment = await this.prisma.payment.findFirst({
+      where: { id, companyId },
+      select: { invoiceId: true },
+    });
+    if (!payment) throw new NotFoundException('Payment not found');
+    if (payment.invoiceId) {
+      // The Payments delete action removes the entire linked sale, including
+      // its other receipts. Reuse the invoice transaction so stock, ledger and
+      // customer balances follow exactly the same deletion rules in both tabs.
+      const result = await this.deleteInvoice(
+        payment.invoiceId,
+        companyId,
+        userId,
+      );
+      return {
+        ...result,
+        message: 'Payment and linked invoice deleted successfully',
+        paymentId: id,
+        invoiceId: payment.invoiceId,
+      };
+    }
+    return this.mutatePayment(id, companyId, null);
+  }
+
+  private async mutatePayment(
+    id: string,
+    companyId: string,
+    dto: UpdatePaymentDto | null,
+  ) {
+    // Concurrent corrections must not overwrite each other's financial totals.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(
+          async (tx) => {
+            const payment = await tx.payment.findFirst({
+              where: { id, companyId },
+              include: { invoice: true },
+            });
+            if (!payment) throw new NotFoundException('Payment not found');
+            const invoice = payment.invoice;
+            if (invoice?.status === InvoiceStatus.CANCELLED) {
+              throw new BadRequestException(
+                'Cannot change payments on a cancelled invoice',
+              );
+            }
+
+            const amount = dto ? (dto.amount ?? payment.amount) : 0;
+            const paymentMode = dto?.paymentMode ?? payment.paymentMode;
+            if (dto && (!Number.isFinite(amount) || amount <= 0)) {
+              throw new BadRequestException(
+                'Payment amount must be greater than zero',
+              );
+            }
+            if (dto && paymentMode === PaymentMode.CREDIT) {
+              throw new BadRequestException(
+                'A received payment cannot use CREDIT mode',
+              );
+            }
+            const delta = Number((amount - payment.amount).toFixed(2));
+            const paymentDate =
+              dto?.paymentDate === undefined
+                ? payment.paymentDate
+                : new Date(dto.paymentDate);
+            if (Number.isNaN(paymentDate.getTime())) {
+              throw new BadRequestException('Invalid payment date');
+            }
+            const data = {
+              amount,
+              paymentMode,
+              paymentDate,
+              referenceId:
+                dto?.referenceId === undefined
+                  ? payment.referenceId
+                  : dto.referenceId,
+              notes: dto?.notes === undefined ? payment.notes : dto.notes,
+            };
+            const customerId = payment.customerId ?? invoice?.customerId;
+            let invoiceDelta = 0;
+            let correctedInvoice: Invoice | undefined;
+
+            if (dto?.adjustInvoiceTotal) {
+              if (!invoice || invoice.eventOrderId) {
+                throw new BadRequestException(
+                  'Invoice total correction requires a regular sale invoice',
+                );
+              }
+              const receiptCount = await tx.payment.count({
+                where: { companyId, invoiceId: invoice.id },
+              });
+              if (
+                receiptCount !== 1 ||
+                Math.abs(invoice.paidAmount - payment.amount) > 0.001
+              ) {
+                throw new BadRequestException(
+                  'Invoice total correction requires one receipt and no on-account allocations',
+                );
+              }
+              if (dto.amount === undefined) {
+                throw new BadRequestException(
+                  'Amount is required when correcting the invoice total',
+                );
+              }
+              const totals = await this.correctInvoiceLineAmounts(
+                tx,
+                invoice,
+                amount,
+              );
+              invoiceDelta = Number((amount - invoice.totalAmount).toFixed(2));
+              correctedInvoice = await tx.invoice.update({
+                where: { id: invoice.id },
+                data: {
+                  ...totals,
+                  paidAmount: amount,
+                  balanceDue: 0,
+                  status: InvoiceStatus.PAID,
+                },
+              });
+              if (customerId) {
+                await tx.customerLedger.updateMany({
+                  where: {
+                    companyId,
+                    customerId,
+                    entryType: 'INVOICE',
+                    referenceNo: invoice.invoiceNumber,
+                  },
+                  data: {
+                    debitAmount: amount,
+                    cgst: totals.cgst,
+                    sgst: totals.sgst,
+                    igst: totals.igst,
+                  },
+                });
+              }
+            }
+
+            if (invoice && !dto?.adjustInvoiceTotal && delta !== 0) {
+              const paidAmount = Number(
+                (invoice.paidAmount + delta).toFixed(2),
+              );
+              if (paidAmount < 0 || paidAmount > invoice.totalAmount + 0.01) {
+                throw new BadRequestException(
+                  'Payment exceeds the invoice balance',
+                );
+              }
+              await this.setInvoicePaidAmount(tx, invoice, paidAmount);
+            } else if (!invoice && customerId && delta !== 0) {
+              await this.adjustAccountPayment(tx, companyId, customerId, delta);
+            }
+
+            if (invoice?.eventOrderId) {
+              const event = await tx.eventOrder.findFirst({
+                where: { id: invoice.eventOrderId, companyId },
+              });
+              if (!event || event.status === 'CANCELLED') {
+                throw new BadRequestException(
+                  'Cannot change payments on a cancelled or missing event',
+                );
+              }
+              // Legacy mirrors have no shared foreign key. Match only a unique
+              // receipt from the same transaction; ambiguity must never delete one.
+              const mirrors = await tx.eventOrderPayment.findMany({
+                where: {
+                  companyId,
+                  eventOrderId: event.id,
+                  amount: payment.amount,
+                  paymentMode: payment.paymentMode,
+                  referenceId: payment.referenceId,
+                  createdById: payment.createdById,
+                  // PostgreSQL's now() is identical for inserts in one transaction.
+                  createdAt: payment.createdAt,
+                },
+              });
+              if (mirrors.length !== 1) {
+                throw new BadRequestException(
+                  'Cannot uniquely link the event payment; reconcile these receipts before changing this payment',
+                );
+              }
+              if (mirrors.length === 1) {
+                if (dto) {
+                  await tx.eventOrderPayment.update({
+                    where: { id: mirrors[0].id },
+                    data,
+                  });
+                } else {
+                  await tx.eventOrderPayment.delete({
+                    where: { id: mirrors[0].id },
+                  });
+                }
+              }
+              if (delta !== 0) {
+                const advancePaid = Number(
+                  (event.advancePaid + delta).toFixed(2),
+                );
+                const balanceDue = Number(
+                  (event.totalAmount - advancePaid).toFixed(2),
+                );
+                if (advancePaid < 0 || balanceDue < -0.01) {
+                  throw new BadRequestException(
+                    'Payment exceeds the event balance',
+                  );
+                }
+                await tx.eventOrder.update({
+                  where: { id: event.id },
+                  data: {
+                    advancePaid,
+                    balanceDue: Math.max(0, balanceDue),
+                    paymentStatus:
+                      advancePaid <= 0
+                        ? 'UNPAID'
+                        : balanceDue <= 0.01
+                          ? 'PAID'
+                          : 'PARTIAL',
+                  },
+                });
+              }
+            }
+
+            if (customerId) {
+              const customer = await tx.customer.findFirst({
+                where: { id: customerId, companyId },
+              });
+              if (!customer) throw new NotFoundException('Customer not found');
+              if (!invoice && delta > customer.outstandingBalance + 0.01) {
+                throw new BadRequestException(
+                  'Payment exceeds customer outstanding',
+                );
+              }
+              const updatedCustomer = await tx.customer.update({
+                where: { id: customerId },
+                data: {
+                  outstandingBalance: {
+                    decrement: Number((delta - invoiceDelta).toFixed(2)),
+                  },
+                },
+              });
+              const where = {
+                companyId,
+                customerId,
+                entryType: 'PAYMENT' as const,
+                referenceNo: payment.paymentNumber,
+              };
+              if (dto) {
+                await tx.customerLedger.updateMany({
+                  where,
+                  data: {
+                    creditAmount: amount,
+                    paymentMode,
+                    entryDate: paymentDate,
+                  },
+                });
+              } else {
+                await tx.customerLedger.deleteMany({ where });
+              }
+              // Rebuild running balances, preserving any opening dues that have
+              // no ledger row. This also handles moving a receipt to another date.
+              await rebuildCustomerLedger(
+                tx,
+                companyId,
+                customerId,
+                updatedCustomer.outstandingBalance,
+              );
+            }
+
+            if (!dto) {
+              await tx.payment.delete({ where: { id } });
+              return {
+                success: true,
+                message: 'Payment deleted successfully',
+                paymentId: id,
+              };
+            }
+            const updated = await tx.payment.update({ where: { id }, data });
+            return {
+              success: true,
+              message: 'Payment updated successfully',
+              payment: updated,
+              ...(correctedInvoice ? { invoice: correctedInvoice } : {}),
+            };
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+      } catch (error) {
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2034' &&
+          attempt < 2
+        )
+          continue;
+        throw error;
+      }
+    }
+  }
+
+  private async correctInvoiceLineAmounts(
+    tx: Prisma.TransactionClient,
+    invoice: Invoice,
+    totalAmount: number,
+  ) {
+    const items = await tx.invoiceItem.findMany({
+      where: { invoiceId: invoice.id, companyId: invoice.companyId },
+      orderBy: { id: 'asc' },
+    });
+    const originalTotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
+    if (
+      !items.length ||
+      originalTotal <= 0 ||
+      items.some((item) => item.quantity <= 0 || item.lineTotal < 0)
+    ) {
+      throw new BadRequestException(
+        'Invoice items cannot be proportionally corrected; edit the invoice items instead',
+      );
+    }
+    const round = (value: number) => Number(value.toFixed(2));
+    const taxRate = invoice.gstEnabled ? invoice.gstRate : 0;
+    let allocatedCents = 0;
+    let totalTax = 0;
+    const targetCents = Math.round(totalAmount * 100);
+    let cumulativeWeight = 0;
+    for (const item of items) {
+      // Cumulative cent allocation keeps even tiny corrections exact and
+      // prevents a rounding remainder from making the final line negative.
+      cumulativeWeight += item.lineTotal;
+      const nextCents = Math.round(
+        (targetCents * cumulativeWeight) / originalTotal,
+      );
+      const lineTotal = (nextCents - allocatedCents) / 100;
+      allocatedCents = nextCents;
+      const taxAmount = round((lineTotal * taxRate) / (100 + taxRate));
+      const discount = round((item.discount * totalAmount) / originalTotal);
+      const unitPrice = Number(
+        ((lineTotal - taxAmount + discount) / item.quantity).toFixed(8),
+      );
+      await tx.invoiceItem.update({
+        where: { id: item.id },
+        data: { unitPrice, discount, taxAmount, lineTotal },
+      });
+      totalTax = round(totalTax + taxAmount);
+    }
+    const igst = invoice.igst > 0 ? totalTax : 0;
+    const cgst = igst > 0 ? 0 : round(totalTax / 2);
+    return {
+      totalAmount,
+      subtotal: round(totalAmount - totalTax),
+      cgst,
+      sgst: igst > 0 ? 0 : round(totalTax - cgst),
+      igst,
+    };
+  }
+
+  private async setInvoicePaidAmount(
+    tx: Prisma.TransactionClient,
+    invoice: Invoice,
+    paidAmount: number,
+  ) {
+    const balanceDue = Math.max(
+      0,
+      Number((invoice.totalAmount - paidAmount).toFixed(2)),
+    );
+    await tx.invoice.update({
+      where: { id: invoice.id },
+      data: {
+        paidAmount,
+        balanceDue,
+        status:
+          balanceDue <= 0.01
+            ? InvoiceStatus.PAID
+            : paidAmount > 0
+              ? InvoiceStatus.PARTIAL
+              : InvoiceStatus.CONFIRMED,
+      },
+    });
+  }
+
+  private async adjustAccountPayment(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    customerId: string,
+    delta: number,
+  ) {
+    // Account receipts are allocated oldest first without allocation rows.
+    // Reverse from the newest allocated invoice, preserving direct receipts.
+    const invoices = await tx.invoice.findMany({
+      where: {
+        companyId,
+        customerId,
+        status: {
+          in: [
+            InvoiceStatus.CONFIRMED,
+            InvoiceStatus.PARTIAL,
+            InvoiceStatus.PAID,
+          ],
+        },
+      },
+      orderBy: [
+        { invoiceDate: delta > 0 ? 'asc' : 'desc' },
+        { id: delta > 0 ? 'asc' : 'desc' },
+      ],
+    });
+    let remaining = Math.abs(delta);
+    for (const invoice of invoices) {
+      if (remaining <= 0.001) break;
+      let available = invoice.balanceDue;
+      if (delta < 0) {
+        const direct = await tx.payment.aggregate({
+          where: { companyId, invoiceId: invoice.id },
+          _sum: { amount: true },
+        });
+        available = Math.max(0, invoice.paidAmount - (direct._sum.amount ?? 0));
+      }
+      const applied = Math.min(remaining, available);
+      if (applied <= 0) continue;
+      await this.setInvoicePaidAmount(
+        tx,
+        invoice,
+        Number(
+          (invoice.paidAmount + (delta > 0 ? applied : -applied)).toFixed(2),
+        ),
+      );
+      remaining = Number((remaining - applied).toFixed(2));
+    }
+    // Any remainder belongs to opening dues, which have no invoice record.
+  }
+
   // LIST PAYMENTS
 
   async findAllPayments(filters: PaymentFilterDto, companyId: string) {
@@ -934,14 +1366,8 @@ export class BillingService {
     if (filters.customerId) where.customerId = filters.customerId;
 
     if (filters.dateFrom || filters.dateTo) {
-      const dateFilter: Prisma.DateTimeFilter = {};
-      if (filters.dateFrom) dateFilter.gte = new Date(filters.dateFrom);
-      if (filters.dateTo) {
-        const end = new Date(filters.dateTo);
-        end.setHours(23, 59, 59, 999);
-        dateFilter.lte = end;
-      }
-      where.paymentDate = dateFilter;
+      const { start, end } = resolveBillingDateRange(filters);
+      where.paymentDate = { gte: start, lte: end };
     }
 
     if (filters.search?.trim()) {
@@ -960,7 +1386,10 @@ export class BillingService {
         where,
         skip,
         take: limit,
-        orderBy: { paymentDate: 'desc' },
+        // Checkout uses the bill date as paymentDate, often midnight or a
+        // backdated day. Show newly recorded receipts first, with a stable
+        // tie-breaker for split payments created in the same transaction.
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         include: {
           customer: { select: { id: true, name: true, phone: true } },
           invoice: {
@@ -969,43 +1398,62 @@ export class BillingService {
               invoiceNumber: true,
               invoiceDate: true,
               totalAmount: true,
+              paidAmount: true,
+              eventOrderId: true,
+              _count: { select: { payments: true } },
             },
           },
         },
       }),
     ]);
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    const { start: todayStart, end: todayEnd } = resolveBillingDateRange({});
 
-    const todayByMode = await this.prisma.payment.groupBy({
-      by: ['paymentMode'],
-      where: { companyId, paymentDate: { gte: todayStart, lte: todayEnd } },
-      _sum: { amount: true },
-      _count: true,
-    });
+    const todayRange = { gte: todayStart, lte: todayEnd };
+    const [todayByMode, periodByMode] = await Promise.all([
+      this.prisma.payment.groupBy({
+        by: ['paymentMode'],
+        where: { companyId, paymentDate: todayRange },
+        _sum: { amount: true },
+        _count: true,
+      }),
+      this.prisma.payment.groupBy({
+        by: ['paymentMode'],
+        where: { ...where, paymentDate: where.paymentDate ?? todayRange },
+        _sum: { amount: true },
+        _count: true,
+      }),
+    ]);
 
-    const todaySummary = {
-      CASH: 0,
-      UPI: 0,
-      BANK_TRANSFER: 0,
-      CREDIT: 0,
-      total: 0,
-      count: 0,
+    const summarize = (rows: typeof todayByMode) => {
+      const summary = {
+        CASH: 0,
+        UPI: 0,
+        CARD: 0,
+        BANK_TRANSFER: 0,
+        CREDIT: 0,
+        total: 0,
+        count: 0,
+      };
+      rows.forEach((row) => {
+        const key = row.paymentMode as keyof typeof summary;
+        if (key in summary) {
+          (summary[key] as number) = row._sum.amount ?? 0;
+        }
+        summary.total += row._sum.amount ?? 0;
+        summary.count += row._count;
+      });
+      return summary;
     };
-    todayByMode.forEach((row) => {
-      const key = row.paymentMode as keyof typeof todaySummary;
-      if (key in todaySummary) {
-        (todaySummary[key] as number) = row._sum.amount ?? 0;
-      }
-      todaySummary.total += row._sum.amount ?? 0;
-      todaySummary.count += row._count;
-    });
 
     const data = payments.map((p) => ({
       ...p,
+      canAdjustInvoiceTotal: Boolean(
+        p.invoice &&
+        !p.invoice.eventOrderId &&
+        p.invoice._count.payments === 1 &&
+        Math.abs(p.invoice.paidAmount - p.amount) <= 0.001,
+      ),
       invoiceLabel:
         p.invoice?.invoiceNumber ??
         (p.notes?.toLowerCase().includes('opening balance')
@@ -1015,7 +1463,8 @@ export class BillingService {
 
     return {
       data,
-      todaySummary,
+      todaySummary: summarize(todayByMode),
+      summary: summarize(periodByMode),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -1386,77 +1835,138 @@ export class BillingService {
   }
 
   async deleteInvoice(invoiceId: string, companyId: string, userId: string) {
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id: invoiceId, companyId },
-      include: {
-        items: true,
-        payments: true,
-      },
-    });
-
-    if (!invoice) {
-      throw new NotFoundException('Invoice not found');
-    }
-
-    if (invoice.eventOrderId) {
-      throw new BadRequestException(
-        'This invoice belongs to an event order. Delete it from Event Orders.',
-      );
-    }
-
-    return this.prisma.$transaction(async (tx) => {
-      for (const item of invoice.items) {
-        const updated = await tx.product.update({
-          where: { id: item.productId },
-          data: { stock: { increment: item.quantity } },
-          select: { stock: true },
+    return this.prisma.$transaction(
+      async (tx) => {
+        const invoice = await tx.invoice.findFirst({
+          where: { id: invoiceId, companyId },
+          include: {
+            items: true,
+            payments: true,
+          },
         });
 
-        await tx.stockMovement.create({
-          data: {
+        if (!invoice) {
+          throw new NotFoundException('Invoice not found');
+        }
+
+        if (invoice.eventOrderId) {
+          throw new BadRequestException(
+            'This invoice belongs to an event order. Delete it from Event Orders.',
+          );
+        }
+
+        // Cancellation already restored the goods. Never restock them twice.
+        const itemsToRestore =
+          invoice.status === InvoiceStatus.CANCELLED ? [] : invoice.items;
+        for (const item of itemsToRestore) {
+          const updated = await tx.product.update({
+            where: { id: item.productId },
+            data: { stock: { increment: item.quantity } },
+            select: { stock: true, status: true },
+          });
+
+          if (
+            updated.stock > 0 &&
+            updated.status === ProductStatus.OUT_OF_STOCK
+          ) {
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { status: ProductStatus.ACTIVE },
+            });
+          }
+
+          await tx.stockMovement.create({
+            data: {
+              companyId,
+              productId: item.productId,
+              productName: item.productName,
+              sku: item.sku,
+              unit: item.unit,
+              type: MovementType.STOCK_IN,
+              source: MovementSource.CUSTOMER_RETURN,
+              quantity: item.quantity,
+              balanceAfter: updated.stock,
+              referenceId: invoice.invoiceNumber,
+              remarks: `Stock restored from deleted invoice ${invoice.invoiceNumber}`,
+              createdById: userId,
+            },
+          });
+        }
+
+        if (invoice.customerId) {
+          const ledgerWhere: Prisma.CustomerLedgerWhereInput = {
             companyId,
-            productId: item.productId,
-            productName: item.productName,
-            sku: item.sku,
-            unit: item.unit,
-            type: MovementType.STOCK_IN,
-            source: MovementSource.CUSTOMER_RETURN,
-            quantity: item.quantity,
-            balanceAfter: updated.stock,
-            referenceId: invoice.invoiceNumber,
-            remarks: `Stock restored from deleted invoice ${invoice.invoiceNumber}`,
-            createdById: userId,
-          },
+            customerId: invoice.customerId,
+            OR: [
+              {
+                referenceNo: invoice.invoiceNumber,
+                entryType: { in: ['INVOICE', 'CREDIT_NOTE'] },
+              },
+              {
+                referenceNo: {
+                  in: invoice.payments.map((payment) => payment.paymentNumber),
+                },
+                entryType: 'PAYMENT',
+              },
+            ],
+          };
+          const removedEntries = await tx.customerLedger.findMany({
+            where: ledgerWhere,
+          });
+          // Remove the sale and only its linked receipts. On-account receipts
+          // remain as customer credit, even if allocated to this invoice earlier.
+          const hasInvoiceEntry = removedEntries.some(
+            (entry) => entry.entryType === 'INVOICE',
+          );
+          const balanceToReverse = hasInvoiceEntry
+            ? removedEntries.reduce(
+                (sum, entry) => sum + entry.debitAmount - entry.creditAmount,
+                0,
+              )
+            : invoice.status === InvoiceStatus.CANCELLED
+              ? 0
+              : invoice.totalAmount -
+                invoice.payments.reduce(
+                  (sum, payment) => sum + payment.amount,
+                  0,
+                );
+          const customer = await tx.customer.update({
+            where: { id: invoice.customerId },
+            data: {
+              outstandingBalance: {
+                decrement: Number(balanceToReverse.toFixed(2)),
+              },
+            },
+            select: { outstandingBalance: true },
+          });
+          await tx.customerLedger.deleteMany({ where: ledgerWhere });
+          await rebuildCustomerLedger(
+            tx,
+            companyId,
+            invoice.customerId,
+            customer.outstandingBalance,
+          );
+        }
+
+        // Delete payments explicitly (in case cascade isn't set on the FK).
+        await tx.payment.deleteMany({
+          where: { invoiceId: invoice.id, companyId },
         });
-      }
 
-      // Roll back the customer's outstanding balance.
-      if (invoice.customerId && invoice.balanceDue > 0) {
-        await tx.customer.update({
-          where: { id: invoice.customerId },
-          data: {
-            outstandingBalance: { decrement: invoice.balanceDue },
-          },
+        // Finally, delete the invoice. InvoiceItem rows cascade-delete via FK.
+        await tx.invoice.delete({
+          where: { id: invoice.id },
         });
-      }
 
-      // Delete payments explicitly (in case cascade isn't set on the FK).
-      await tx.payment.deleteMany({
-        where: { invoiceId: invoice.id },
-      });
-
-      // Finally, delete the invoice. InvoiceItem rows cascade-delete via FK.
-      await tx.invoice.delete({
-        where: { id: invoice.id },
-      });
-
-      return {
-        success: true,
-        message: `Invoice ${invoice.invoiceNumber} deleted. Stock restored, outstanding rolled back.`,
-        restoredItems: invoice.items.length,
-        refundedPayments: invoice.payments.length,
-      };
-    });
+        return {
+          success: true,
+          message: `Invoice ${invoice.invoiceNumber} deleted. Stock restored, outstanding rolled back.`,
+          restoredItems: itemsToRestore.length,
+          refundedPayments: invoice.payments.length,
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
   }
 
   // ─── EVENT ORDER → INVOICE (no stock movement) ───

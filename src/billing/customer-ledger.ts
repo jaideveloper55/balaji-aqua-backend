@@ -5,6 +5,33 @@ type DatedLedgerEntry = Omit<
   'balance' | 'entryDate'
 > & { entryDate: Date };
 
+/** Rebuild after removing or moving entries, preserving unrecorded opening dues. */
+export async function rebuildCustomerLedger(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  customerId: string,
+  currentBalance: number,
+) {
+  const entries = await tx.customerLedger.findMany({
+    where: { companyId, customerId },
+    orderBy: [{ entryDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+  });
+  let balance =
+    currentBalance -
+    entries.reduce((sum, row) => sum + row.debitAmount - row.creditAmount, 0);
+  for (const entry of entries) {
+    balance = Number(
+      (balance + entry.debitAmount - entry.creditAmount).toFixed(2),
+    );
+    if (entry.balance !== balance) {
+      await tx.customerLedger.update({
+        where: { id: entry.id },
+        data: { balance },
+      });
+    }
+  }
+}
+
 /** Includes any opening balance already carried in the customer's live balance. */
 export async function getCustomerBalanceAt(
   tx: Prisma.TransactionClient,
