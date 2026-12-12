@@ -8,7 +8,6 @@ import {
   Delete,
   Query,
   UseGuards,
-  Req,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
@@ -25,6 +24,8 @@ import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpenseDto } from './dto/query-expense.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { CurrentCompany } from '../common/guards/current-company.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 
 @ApiTags('Expenses')
@@ -38,51 +39,54 @@ export class ExpensesController {
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Create a new expense' })
   @ApiResponse({ status: 201, description: 'Expense created' })
-  create(@Req() req: any, @Body() dto: CreateExpenseDto) {
-    return this.expensesService.create(
-      req.user.companyIds[0],
-      req.user.sub,
-      dto,
-    );
+  create(
+    @CurrentCompany() companyId: string,
+    @CurrentUser('sub') userId: string,
+    @Body() dto: CreateExpenseDto,
+  ) {
+    return this.expensesService.create(companyId, userId, dto);
   }
 
   @Get()
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'List expenses (paginated + filtered)' })
-  findAll(@Req() req: any, @Query() query: QueryExpenseDto) {
-    return this.expensesService.findAll(req.user.companyIds[0], query);
+  findAll(
+    @CurrentCompany() companyId: string,
+    @Query() query: QueryExpenseDto,
+  ) {
+    return this.expensesService.findAll(companyId, query);
   }
 
   @Get('stats')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Expense overview stats' })
-  getStats(@Req() req: any) {
-    return this.expensesService.getStats(req.user.companyIds[0]);
+  getStats(@CurrentCompany() companyId: string) {
+    return this.expensesService.getStats(companyId);
   }
 
   @Get(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Get one expense' })
-  findOne(@Req() req: any, @Param('id') id: string) {
-    return this.expensesService.findOne(req.user.companyIds[0], id);
+  findOne(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.expensesService.findOne(companyId, id);
   }
 
   @Patch(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Update an expense' })
   update(
-    @Req() req: any,
+    @CurrentCompany() companyId: string,
     @Param('id') id: string,
     @Body() dto: UpdateExpenseDto,
   ) {
-    return this.expensesService.update(req.user.companyIds[0], id, dto);
+    return this.expensesService.update(companyId, id, dto);
   }
 
   @Delete(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Delete an expense' })
-  remove(@Req() req: any, @Param('id') id: string) {
-    return this.expensesService.remove(req.user.companyIds[0], id);
+  remove(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.expensesService.remove(companyId, id);
   }
 }

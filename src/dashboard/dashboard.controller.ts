@@ -18,7 +18,7 @@ import {
   DashboardSummaryDto,
   DashboardSummaryQueryDto,
 } from './dto/dashboard-summary.dto';
-import { CurrentUser } from 'src/common/decorators/current-user.decorator';
+import { CurrentCompany } from 'src/common/guards/current-company.decorator';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 
 @ApiTags('Dashboard')
@@ -40,11 +40,11 @@ export class DashboardController {
   })
   @ApiOkResponse({ type: DashboardSummaryDto })
   async getSummary(
-    @CurrentUser() user: { companyId: string },
+    @CurrentCompany() companyId: string,
     @Query() query: DashboardSummaryQueryDto,
   ): Promise<DashboardSummaryDto> {
     return this.dashboardService.getSummary(
-      user.companyId,
+      companyId,
       query.dateFrom,
       query.dateTo,
     );

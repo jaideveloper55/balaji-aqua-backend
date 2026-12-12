@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { validateExpenseReferences } from './validate-expense-references';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, ExpenseStatus } from '@prisma/client';
 import { CreateExpenseDto } from './dto/create-expense.dto';
@@ -69,6 +70,7 @@ export class ExpensesService {
   }
 
   async create(companyId: string, userId: string, dto: CreateExpenseDto) {
+    await validateExpenseReferences(this.prisma, companyId, dto);
     const expenseNo = await this.generateExpenseNo(companyId);
 
     return this.prisma.expense.create({
@@ -252,6 +254,7 @@ export class ExpensesService {
     });
     if (!existing) throw new NotFoundException();
 
+    await validateExpenseReferences(this.prisma, companyId, dto);
     // 2. Update the expense record
     // The edit form sends YYYY-MM-DD, which must be converted for Prisma's
     // DateTime field just as it is in create(). Keep omitted dates unchanged.

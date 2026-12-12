@@ -37,6 +37,12 @@ describe('Expense updates', () => {
 
   function setup(existing: Expense | null = expense) {
     const prisma = {
+      vendor: {
+        findFirst: jest.fn().mockResolvedValue({ id: expense.vendorId }),
+      },
+      expenseCategory: {
+        findFirst: jest.fn().mockResolvedValue({ id: expense.categoryId }),
+      },
       expense: {
         findFirst: jest.fn().mockResolvedValue(existing),
         update: jest.fn(

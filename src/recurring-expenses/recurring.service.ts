@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { validateExpenseReferences } from '../expenses/validate-expense-references';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, RecurringFrequency } from '@prisma/client';
 import { CreateRecurringDto } from './dto/create-recurring.dto';
@@ -31,6 +32,7 @@ export class RecurringService {
 
   // ─── Create ──────────────────────────────────────────────────────────────
   async create(companyId: string, dto: CreateRecurringDto) {
+    await validateExpenseReferences(this.prisma, companyId, dto);
     return this.prisma.recurringExpense.create({
       data: {
         companyId,
@@ -109,6 +111,7 @@ export class RecurringService {
   // ─── Update ──────────────────────────────────────────────────────────────
   async update(companyId: string, id: string, dto: UpdateRecurringDto) {
     await this.findOne(companyId, id);
+    await validateExpenseReferences(this.prisma, companyId, dto);
     const data: Prisma.RecurringExpenseUpdateInput = { ...dto } as any;
     if (dto.amount !== undefined) data.amount = new Prisma.Decimal(dto.amount);
     if (dto.nextDue !== undefined) data.nextDue = new Date(dto.nextDue);

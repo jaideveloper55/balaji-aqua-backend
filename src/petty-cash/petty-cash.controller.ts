@@ -6,7 +6,6 @@ import {
   Body,
   Query,
   UseGuards,
-  Req,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
@@ -24,6 +23,7 @@ import { SpendCashDto } from './dto/spend-cash.dto';
 import { QueryPettyCashDto } from './dto/query-petty-cash.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
+import { CurrentCompany } from '../common/guards/current-company.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 
 @ApiTags('Petty Cash')
@@ -37,16 +37,19 @@ export class PettyCashController {
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Get current petty cash balance + today activity' })
   @ApiResponse({ status: 200, description: 'Balance returned' })
-  getBalance(@Req() req: any) {
-    return this.pettyCashService.getBalance(req.user.companyIds[0]);
+  getBalance(@CurrentCompany() companyId: string) {
+    return this.pettyCashService.getBalance(companyId);
   }
 
   @Get('transactions')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Get petty cash transaction log' })
   @ApiResponse({ status: 200, description: 'Transactions returned' })
-  getTransactions(@Req() req: any, @Query() query: QueryPettyCashDto) {
-    return this.pettyCashService.getTransactions(req.user.companyIds[0], query);
+  getTransactions(
+    @CurrentCompany() companyId: string,
+    @Query() query: QueryPettyCashDto,
+  ) {
+    return this.pettyCashService.getTransactions(companyId, query);
   }
 
   @Post('add')
@@ -54,8 +57,8 @@ export class PettyCashController {
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Add cash to petty cash box (IN)' })
   @ApiResponse({ status: 201, description: 'Cash added, balance updated' })
-  addCash(@Req() req: any, @Body() dto: AddCashDto) {
-    return this.pettyCashService.addCash(req.user.companyIds[0], dto);
+  addCash(@CurrentCompany() companyId: string, @Body() dto: AddCashDto) {
+    return this.pettyCashService.addCash(companyId, dto);
   }
 
   @Post('spend')
@@ -67,8 +70,8 @@ export class PettyCashController {
     description: 'Expense recorded, balance updated',
   })
   @ApiResponse({ status: 400, description: 'Insufficient cash balance' })
-  spendCash(@Req() req: any, @Body() dto: SpendCashDto) {
-    return this.pettyCashService.spendCash(req.user.companyIds[0], dto);
+  spendCash(@CurrentCompany() companyId: string, @Body() dto: SpendCashDto) {
+    return this.pettyCashService.spendCash(companyId, dto);
   }
 
   @Patch('reconcile')
@@ -76,7 +79,7 @@ export class PettyCashController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reconcile all petty cash transactions up to now' })
   @ApiResponse({ status: 200, description: '{ message, reconciledTill }' })
-  reconcile(@Req() req: any) {
-    return this.pettyCashService.reconcile(req.user.companyIds[0]);
+  reconcile(@CurrentCompany() companyId: string) {
+    return this.pettyCashService.reconcile(companyId);
   }
 }

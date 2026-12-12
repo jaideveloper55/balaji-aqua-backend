@@ -8,7 +8,6 @@ import {
   Delete,
   Query,
   UseGuards,
-  Req,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
@@ -21,6 +20,7 @@ import {
 import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
+import { CurrentCompany } from '../common/guards/current-company.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { VendorsService } from './Vendors.service';
 import { CreateVendorDto } from './dto/Create vendor.dto';
@@ -38,54 +38,54 @@ export class VendorsController {
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Create a vendor' })
   @ApiResponse({ status: 201, description: 'Vendor created' })
-  create(@Req() req: any, @Body() dto: CreateVendorDto) {
-    return this.vendorsService.create(req.user.companyIds[0], dto);
+  create(@CurrentCompany() companyId: string, @Body() dto: CreateVendorDto) {
+    return this.vendorsService.create(companyId, dto);
   }
 
   @Get()
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'List vendors with paid YTD & outstanding' })
-  findAll(@Req() req: any, @Query() query: QueryVendorDto) {
-    return this.vendorsService.findAll(req.user.companyIds[0], query);
+  findAll(@CurrentCompany() companyId: string, @Query() query: QueryVendorDto) {
+    return this.vendorsService.findAll(companyId, query);
   }
 
   @Get('stats')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Vendor summary stats' })
-  getStats(@Req() req: any) {
-    return this.vendorsService.getStats(req.user.companyIds[0]);
+  getStats(@CurrentCompany() companyId: string) {
+    return this.vendorsService.getStats(companyId);
   }
 
   @Get('simple')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Simple list for dropdowns' })
-  listSimple(@Req() req: any) {
-    return this.vendorsService.listSimple(req.user.companyIds[0]);
+  listSimple(@CurrentCompany() companyId: string) {
+    return this.vendorsService.listSimple(companyId);
   }
 
   @Get(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Get one vendor' })
-  findOne(@Req() req: any, @Param('id') id: string) {
-    return this.vendorsService.findOne(req.user.companyIds[0], id);
+  findOne(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.vendorsService.findOne(companyId, id);
   }
 
   @Patch(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Update a vendor' })
   update(
-    @Req() req: any,
+    @CurrentCompany() companyId: string,
     @Param('id') id: string,
     @Body() dto: UpdateVendorDto,
   ) {
-    return this.vendorsService.update(req.user.companyIds[0], id, dto);
+    return this.vendorsService.update(companyId, id, dto);
   }
 
   @Delete(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Delete a vendor' })
-  remove(@Req() req: any, @Param('id') id: string) {
-    return this.vendorsService.remove(req.user.companyIds[0], id);
+  remove(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.vendorsService.remove(companyId, id);
   }
 }

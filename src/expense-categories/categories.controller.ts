@@ -8,7 +8,6 @@ import {
   Delete,
   Query,
   UseGuards,
-  Req,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
@@ -25,11 +24,8 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 import { QueryCategoryDto } from './dto/query-category.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
+import { CurrentCompany } from '../common/guards/current-company.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
-
-// WHY companyIds[0]:
-// jwt.strategy.ts validate() returns companyIds[] (array) not companyId (string)
-// because the system supports multi-company users.
 
 @ApiTags('Expense Categories')
 @ApiBearerAuth()
@@ -42,54 +38,57 @@ export class CategoriesController {
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Create an expense category (with budget)' })
   @ApiResponse({ status: 201, description: 'Category created' })
-  create(@Req() req: any, @Body() dto: CreateCategoryDto) {
-    return this.categoriesService.create(req.user.companyIds[0], dto);
+  create(@CurrentCompany() companyId: string, @Body() dto: CreateCategoryDto) {
+    return this.categoriesService.create(companyId, dto);
   }
 
   @Get()
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'List categories with budget usage' })
-  findAll(@Req() req: any, @Query() query: QueryCategoryDto) {
-    return this.categoriesService.findAll(req.user.companyIds[0], query);
+  findAll(
+    @CurrentCompany() companyId: string,
+    @Query() query: QueryCategoryDto,
+  ) {
+    return this.categoriesService.findAll(companyId, query);
   }
 
   @Get('overview')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Monthly budget overview' })
-  getOverview(@Req() req: any) {
-    return this.categoriesService.getBudgetOverview(req.user.companyIds[0]);
+  getOverview(@CurrentCompany() companyId: string) {
+    return this.categoriesService.getBudgetOverview(companyId);
   }
 
   @Get('simple')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Simple list for dropdowns' })
-  listSimple(@Req() req: any) {
-    return this.categoriesService.listSimple(req.user.companyIds[0]);
+  listSimple(@CurrentCompany() companyId: string) {
+    return this.categoriesService.listSimple(companyId);
   }
 
   @Get(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Get one category' })
-  findOne(@Req() req: any, @Param('id') id: string) {
-    return this.categoriesService.findOne(req.user.companyIds[0], id);
+  findOne(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.categoriesService.findOne(companyId, id);
   }
 
   @Patch(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @ApiOperation({ summary: 'Update category / budget' })
   update(
-    @Req() req: any,
+    @CurrentCompany() companyId: string,
     @Param('id') id: string,
     @Body() dto: UpdateCategoryDto,
   ) {
-    return this.categoriesService.update(req.user.companyIds[0], id, dto);
+    return this.categoriesService.update(companyId, id, dto);
   }
 
   @Delete(':id')
   @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Delete category (if no expenses linked)' })
-  remove(@Req() req: any, @Param('id') id: string) {
-    return this.categoriesService.remove(req.user.companyIds[0], id);
+  remove(@CurrentCompany() companyId: string, @Param('id') id: string) {
+    return this.categoriesService.remove(companyId, id);
   }
 }

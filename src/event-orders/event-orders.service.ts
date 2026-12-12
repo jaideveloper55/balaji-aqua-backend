@@ -30,9 +30,19 @@ export class EventOrdersService {
     private readonly billing: BillingService,
   ) {}
 
+  private async checkCustomer(companyId: string, customerId?: string) {
+    if (customerId == null) return;
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, companyId },
+      select: { id: true },
+    });
+    if (!customer) throw new NotFoundException('Customer not found in this company');
+  }
+
   //  CREATE EVENT ORDER
 
   async create(dto: CreateEventOrderDto, companyId: string, userId: string) {
+    await this.checkCustomer(companyId, dto.customerId);
     const productIds = dto.items.map((i) => i.productId);
     const products = await this.prisma.product.findMany({
       where: {
@@ -396,6 +406,7 @@ export class EventOrdersService {
       );
     }
 
+    await this.checkCustomer(companyId, dto.customerId);
     return this.prisma.eventOrder.update({
       where: { id },
       data: {
