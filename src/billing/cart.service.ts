@@ -14,6 +14,7 @@ import {
 } from './dto/cart.dto';
 
 import { BillingService } from './billing.service';
+import { companyGstRate } from './company-gst';
 
 import {
   InvoiceType,
@@ -131,6 +132,7 @@ export class CartService {
                 unit: true,
 
                 stock: true,
+                reserved: true,
 
                 basePrice: true,
               },
@@ -156,7 +158,7 @@ export class CartService {
 
     if (!cart) {
       cart = await client.cart.create({
-        data: { userId, companyId },
+        data: { userId, companyId, gstRate: await companyGstRate(client, companyId) },
 
         include: {
           items: { include: { product: true } },
@@ -256,9 +258,10 @@ export class CartService {
 
     if (!product) throw new NotFoundException('Product not found or inactive');
 
-    if (product.stock < dto.quantity) {
+    const available = Math.max(0, product.stock - product.reserved);
+    if (available < dto.quantity) {
       throw new BadRequestException(
-        `Insufficient stock. Available: ${product.stock}`,
+        `Insufficient stock. Available: ${available}`,
       );
     }
 
@@ -290,9 +293,9 @@ export class CartService {
       if (existingItem) {
         const newQty = existingItem.quantity + dto.quantity;
 
-        if (newQty > product.stock) {
+        if (newQty > available) {
           throw new BadRequestException(
-            `Cannot add ${dto.quantity} more. Stock available: ${product.stock}, already in cart: ${existingItem.quantity}`,
+            `Cannot add ${dto.quantity} more. Stock available: ${available}, already in cart: ${existingItem.quantity}`,
           );
         }
 
@@ -384,7 +387,7 @@ export class CartService {
       include: {
         cart: true,
 
-        product: { select: { stock: true, basePrice: true } },
+        product: { select: { stock: true, reserved: true, basePrice: true } },
       },
     });
 
@@ -396,9 +399,10 @@ export class CartService {
       if (newQuantity === 0) {
         await tx.cartItem.delete({ where: { id: cartItemId } });
       } else {
-        if (newQuantity > cartItem.product.stock) {
+        const available = Math.max(0, cartItem.product.stock - cartItem.product.reserved);
+        if (newQuantity > available && newQuantity >= cartItem.quantity) {
           throw new BadRequestException(
-            `Only ${cartItem.product.stock} units available in stock`,
+            `Only ${available} units available in stock`,
           );
         }
 
@@ -500,7 +504,9 @@ export class CartService {
 
     const gstEnabled = dto.gstEnabled ?? cart.gstEnabled;
 
-    const gstRate = dto.gstRate ?? cart.gstRate;
+    const gstRate = dto.gstRate === undefined
+      ? cart.gstRate
+      : await companyGstRate(this.prisma, companyId, dto.gstRate);
 
     const discount = dto.discount ?? cart.discount;
 
@@ -582,7 +588,7 @@ export class CartService {
 
           gstEnabled: false,
 
-          gstRate: 18,
+          gstRate: await companyGstRate(tx, companyId),
 
           discount: 0,
 
@@ -636,12 +642,13 @@ export class CartService {
       const product = await this.prisma.product.findUnique({
         where: { id: item.productId },
 
-        select: { stock: true, name: true },
+        select: { stock: true, reserved: true },
       });
 
-      if (!product || product.stock < item.quantity) {
+      const available = product ? Math.max(0, product.stock - product.reserved) : 0;
+      if (!product || available < item.quantity) {
         throw new BadRequestException(
-          `Insufficient stock for "${item.productName}". Available: ${product?.stock ?? 0}`,
+          `Insufficient stock for "${item.productName}". Available: ${available}`,
         );
       }
     }
@@ -1133,6 +1140,7 @@ export class CartService {
 
           invoice: {
             id: invoice.id,
+            customer: invoice.customer,
 
             invoiceNumber: invoice.invoiceNumber,
 

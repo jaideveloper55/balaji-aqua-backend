@@ -12,6 +12,7 @@ import { UpdateProductDto } from './dto/update-product.dto';
 import { QueryProductDto } from './dto/query-product.dto';
 import { NotificationService } from 'src/notifications/notification.service';
 import { SetBomDto } from './dto/bom.dto';
+import { companyGstRate } from '../billing/company-gst';
 
 @Injectable()
 export class ProductsService {
@@ -44,7 +45,7 @@ export class ProductsService {
           description: dto.description,
           basePrice: dto.basePrice,
           costPrice: dto.costPrice ?? 0,
-          gstRate: dto.gstRate ?? 0,
+          gstRate: await companyGstRate(this.prisma, companyId, dto.gstRate ?? 0),
           stock: dto.stock ?? 0,
           minStock: dto.minStock ?? 0,
           companyId,
@@ -249,6 +250,9 @@ export class ProductsService {
         where: { id },
         data: {
           ...dto,
+          gstRate: (dto.isSellable ?? existing.isSellable) && (dto.gstRate !== undefined || dto.isSellable === true)
+            ? await companyGstRate(this.prisma, companyId, dto.gstRate ?? existing.gstRate)
+            : dto.gstRate,
           sku: dto.sku?.trim().toUpperCase(),
           name: dto.name?.trim(),
           status,

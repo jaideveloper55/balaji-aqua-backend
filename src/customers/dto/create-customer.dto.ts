@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsEmail,
   IsEnum,
@@ -48,7 +48,7 @@ export class CreateCustomerDto {
   @IsNotEmpty({ message: 'Customer name is required' })
   @IsString()
   @Length(2, 100, { message: 'Name must be between 2 and 100 characters' })
-  name: string;
+  name!: string;
 
   @ApiProperty({
     description: 'Indian mobile number',
@@ -59,7 +59,7 @@ export class CreateCustomerDto {
   @Matches(/^(\+91[\-\s]?)?[0]?(91)?[789]\d{9}$/, {
     message: 'Please provide a valid Indian mobile number',
   })
-  phone: string;
+  phone!: string;
 
   @ApiPropertyOptional({
     description: 'Email address (optional)',
@@ -69,6 +69,22 @@ export class CreateCustomerDto {
   @IsEmail({}, { message: 'Please provide a valid email address' })
   email?: string;
 
+  @ApiPropertyOptional({
+    description: 'Customer GSTIN (optional). Send null to clear it.',
+    type: String,
+    example: '33AABCU9603R1ZX',
+    nullable: true,
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim().toUpperCase() || null : value,
+  )
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, {
+    message: 'Invalid GSTIN format (expected: 22AAAAA0000A1Z5)',
+  })
+  gstNumber?: string | null;
+
   @ApiProperty({
     description: 'Type of customer',
     enum: CustomerType,
@@ -77,7 +93,7 @@ export class CreateCustomerDto {
   @IsEnum(CustomerType, {
     message: 'Type must be RESIDENTIAL, COMMERCIAL, or INDUSTRIAL',
   })
-  type: CustomerType;
+  type!: CustomerType;
 
   // ---- STEP 2: DELIVERY & PAYMENT ----
 
@@ -87,7 +103,7 @@ export class CreateCustomerDto {
     example: DeliveryFrequency.DAILY,
   })
   @IsEnum(DeliveryFrequency)
-  deliveryFrequency: DeliveryFrequency;
+  deliveryFrequency!: DeliveryFrequency;
 
   @ApiProperty({
     description: 'Preferred payment method',
@@ -95,7 +111,7 @@ export class CreateCustomerDto {
     example: PaymentMode.CASH,
   })
   @IsEnum(PaymentMode)
-  paymentMode: PaymentMode;
+  paymentMode!: PaymentMode;
 
   // Opening balance / outstanding amount at onboarding.
   // Stored on Customer.outstandingBalance and shown in the list table.
@@ -133,7 +149,7 @@ export class CreateCustomerDto {
   })
   @IsNotEmpty({ message: 'Address is required' })
   @IsString()
-  addressLine1: string;
+  addressLine1!: string;
 
   @ApiPropertyOptional({
     description: 'Area, locality (optional)',
@@ -146,12 +162,12 @@ export class CreateCustomerDto {
   @ApiProperty({ example: 'Chennai' })
   @IsNotEmpty()
   @IsString()
-  city: string;
+  city!: string;
 
   @ApiProperty({ example: 'Tamil Nadu' })
   @IsNotEmpty()
   @IsString()
-  state: string;
+  state!: string;
 
   @ApiProperty({
     description: '6-digit Indian pincode',
@@ -161,7 +177,7 @@ export class CreateCustomerDto {
   @Matches(/^[1-9][0-9]{5}$/, {
     message: 'Please provide a valid 6-digit pincode',
   })
-  pincode: string;
+  pincode!: string;
 
   @ApiPropertyOptional({
     description: 'Nearby landmark for delivery',

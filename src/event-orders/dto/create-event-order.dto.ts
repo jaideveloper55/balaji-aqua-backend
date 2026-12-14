@@ -150,11 +150,16 @@ export class CreateEventOrderDto {
   @ApiProperty({
     example: true,
     required: false,
-    description: 'Should we apply 18% GST?',
+    description: 'Apply company GST (5% for water plant, 18% for beverage)?',
   })
   @IsOptional()
   @IsBoolean()
   gstEnabled?: boolean;
+
+  @ApiProperty({ required: false, description: 'Displayed GST rate; the server applies the company rate.' })
+  @IsOptional()
+  @IsNumber()
+  gstRate?: number;
 
   @ApiProperty({
     example: 5000,

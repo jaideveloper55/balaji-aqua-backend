@@ -28,6 +28,7 @@ describe('Missed bill creation', () => {
       sku: 'WATER',
       unit: 'bottle',
       stock: 10,
+      reserved: 0,
       status: 'ACTIVE',
     };
     const invoice = {
@@ -50,7 +51,7 @@ describe('Missed bill creation', () => {
         update: jest.fn(),
       },
       product: {
-        update: jest.fn().mockResolvedValue(product),
+        updateManyAndReturn: jest.fn().mockResolvedValue([product]),
         findMany: jest.fn().mockResolvedValue([product]),
       },
       stockMovement: { create: jest.fn() },
@@ -75,6 +76,7 @@ describe('Missed bill creation', () => {
       },
     };
     const prisma = {
+      company: { findUniqueOrThrow: jest.fn() },
       customer: { findFirst: jest.fn().mockResolvedValue({ id: customerId }) },
       invoice: {
         findFirst: jest.fn().mockResolvedValue({
@@ -125,6 +127,41 @@ describe('Missed bill creation', () => {
       .mockResolvedValue({ message: 'Cart cleared', itemCount: 0 });
     return { tx, prisma, billing, cart, invoice, clearCart };
   }
+
+  it.each([
+    ['WATER_PLANT', 18, 5],
+    ['BEVERAGE', undefined, 18],
+    ['BEVERAGE', 12, 12],
+  ] as const)('uses the company GST for %s with requested rate %s', async (type, requested, rate) => {
+    const { billing, prisma, tx } = setup();
+    prisma.company.findUniqueOrThrow.mockResolvedValue({ type });
+    await billing.createInvoice({
+      invoiceType: InvoiceType.WALK_IN,
+      walkInName: 'Walk-in customer',
+      gstEnabled: true,
+      gstRate: requested,
+      items: [{ productId: 'product-1', quantity: 1, unitPrice: 100 }],
+    }, 'company-1', 'user-1');
+    expect(tx.invoice.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ gstRate: rate, cgst: rate / 2, sgst: rate / 2, totalAmount: 100 + rate }),
+    }));
+  });
+
+  it('refuses to bill reserved stock, including a cart reserved after it was filled', async () => {
+    const { billing, cart, prisma, tx, clearCart } = setup();
+    const product = { id: 'product-1', name: 'Water', stock: 10, reserved: 10 };
+    prisma.product.findMany.mockResolvedValue([product]);
+    prisma.product.findUnique.mockResolvedValue(product);
+    await expect(billing.createInvoice({
+      invoiceType: InvoiceType.WALK_IN, walkInName: 'Guest',
+      items: [{ productId: product.id, quantity: 1, unitPrice: 10 }],
+    }, 'company-1', 'user-1')).rejects.toThrow('Available: 0');
+    await expect(cart.checkout({ paymentMode: PaymentMode.CASH }, 'user-1', 'company-1'))
+      .rejects.toThrow('Available: 0');
+    expect(tx.invoice.create).not.toHaveBeenCalled();
+    expect(tx.product.updateManyAndReturn).not.toHaveBeenCalled();
+    expect(clearCart).not.toHaveBeenCalled();
+  });
 
   it('saves yesterday on the invoice and numbers it for yesterday in this company', async () => {
     const { billing, tx } = setup();

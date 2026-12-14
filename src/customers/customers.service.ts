@@ -127,6 +127,7 @@ export class CustomersService {
           name: true,
           phone: true,
           email: true,
+          gstNumber: true,
           type: true,
           status: true,
           outstandingBalance: true,
@@ -197,6 +198,7 @@ export class CustomersService {
       name: customer.name,
       phone: customer.phone,
       email: customer.email,
+      gstNumber: customer.gstNumber,
       type: customer.type,
       status: customer.status,
       // Address

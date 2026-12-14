@@ -22,12 +22,12 @@ import { InvoiceType, PaymentMode } from '@prisma/client';
 export class CreateInvoiceItemDto {
   @ApiProperty({ description: 'Product ID', example: 'clx123abc' })
   @IsString()
-  productId: string;
+  productId!: string;
 
   @ApiProperty({ description: 'Quantity sold', example: 5 })
   @IsInt()
   @Min(1)
-  quantity: number;
+  quantity!: number;
 
   @ApiProperty({
     description: 'Price per unit (override for custom pricing)',
@@ -35,7 +35,7 @@ export class CreateInvoiceItemDto {
   })
   @IsNumber()
   @Min(0)
-  unitPrice: number;
+  unitPrice!: number;
 
   @ApiPropertyOptional({ description: 'Discount on this line', example: 0 })
   @IsOptional()
@@ -91,7 +91,7 @@ export class CreateInvoiceDto {
 
   @ApiProperty({ enum: InvoiceType, default: InvoiceType.SALE })
   @IsEnum(InvoiceType)
-  invoiceType: InvoiceType;
+  invoiceType!: InvoiceType;
 
   @ApiPropertyOptional({
     description: 'Apply GST to this invoice?',
@@ -101,7 +101,7 @@ export class CreateInvoiceDto {
   @IsBoolean()
   gstEnabled?: boolean;
 
-  @ApiPropertyOptional({ description: 'GST rate % (18 default)', default: 18 })
+  @ApiPropertyOptional({ description: 'GST percentage. Water plant uses 5%; beverage defaults to 18%.' })
   @IsOptional()
   @IsNumber()
   gstRate?: number;
@@ -124,7 +124,7 @@ export class CreateInvoiceDto {
   @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => CreateInvoiceItemDto)
-  items: CreateInvoiceItemDto[];
+  items!: CreateInvoiceItemDto[];
 }
 
 // Update invoice
@@ -161,11 +161,11 @@ export class CreatePaymentDto {
   @ApiProperty({ description: 'Amount received', example: 350 })
   @IsNumber()
   @Min(0.01)
-  amount: number;
+  amount!: number;
 
   @ApiProperty({ enum: PaymentMode, description: 'Cash, UPI, Bank, etc.' })
   @IsEnum(PaymentMode)
-  paymentMode: PaymentMode;
+  paymentMode!: PaymentMode;
 
   @ApiPropertyOptional({
     description: 'UPI ref / cheque no / transaction ID',

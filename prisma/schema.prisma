@@ -183,6 +183,7 @@ model Customer {
   name   String
   phone  String
   email  String?
+  gstNumber String?
   type   CustomerType   @default(RESIDENTIAL)
   status CustomerStatus @default(PENDING)
 

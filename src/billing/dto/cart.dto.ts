@@ -82,7 +82,7 @@ export class UpdateCartSettingsDto {
   invoiceType?: InvoiceType;
 
   @ApiPropertyOptional({
-    description: 'Toggle GST on/off (the GST 18% toggle in UI)',
+    description: 'Toggle GST on or off.',
     example: true,
   })
   @IsOptional()

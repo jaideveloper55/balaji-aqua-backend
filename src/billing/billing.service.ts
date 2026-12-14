@@ -26,6 +26,7 @@ import {
   ProductStatus,
 } from '@prisma/client';
 import { NotificationService } from 'src/notifications/notification.service';
+import { companyGstRate } from './company-gst';
 import { CorrectInvoiceDto } from './dto/update-invoice.dto';
 import { UpdatePaymentDto } from './dto/update-payment.dto';
 import { InventoryService } from 'src/inventory/Inventory.service';
@@ -39,6 +40,15 @@ import {
   resolveBillingDateRange,
 } from './billing-date-range';
 import { getDayClosingCustomers } from './day-closing';
+
+const invoiceCustomerSelect = {
+  id: true,
+  customerCode: true,
+  name: true,
+  phone: true,
+  type: true,
+  gstNumber: true,
+} satisfies Prisma.CustomerSelect;
 
 interface ProcessedItem {
   productId: string;
@@ -294,7 +304,9 @@ export class BillingService {
 
     const productMap = new Map(products.map((p) => [p.id, p]));
 
-    const gstRate = dto.gstEnabled ? (dto.gstRate ?? 18) : 0;
+    const gstRate = dto.gstEnabled
+      ? await companyGstRate(client, companyId, dto.gstRate)
+      : 0;
 
     const { processedItems, subtotal, cgst, sgst, igst, totalAmount } =
       this.calculateTotals(dto.items, dto.gstEnabled ?? false, gstRate);
@@ -308,9 +320,10 @@ export class BillingService {
 
       for (const item of processedItems) {
         const product = productMap.get(item.productId)!;
-        if (product.stock < item.quantity) {
+        const available = Math.max(0, product.stock - product.reserved);
+        if (available < item.quantity) {
           throw new BadRequestException(
-            `Insufficient stock for "${product.name}". Available: ${product.stock}, requested: ${item.quantity}`,
+            `Insufficient stock for "${product.name}". Available: ${available}, requested: ${item.quantity}`,
           );
         }
       }
@@ -360,9 +373,7 @@ export class BillingService {
           items: { include: { product: true } },
           customer: {
             select: {
-              id: true,
-              name: true,
-              phone: true,
+              ...invoiceCustomerSelect,
               outstandingBalance: true,
             },
           },
@@ -405,21 +416,21 @@ export class BillingService {
         const p = productMap.get(item.productId)!;
         const newStock = p.stock - item.quantity;
 
-        const updated = await tx.product.update({
-          where: { id: item.productId },
+        const [updated] = await tx.product.updateManyAndReturn({
+          where: {
+            id: item.productId, companyId, status: ProductStatus.ACTIVE,
+            stock: p.stock, reserved: p.reserved,
+          },
           data: {
             stock: newStock,
 
-            status:
-              p.status === ProductStatus.INACTIVE ||
-              p.status === ProductStatus.ARCHIVED
-                ? p.status
-                : newStock === 0
-                  ? ProductStatus.OUT_OF_STOCK
-                  : ProductStatus.ACTIVE,
+            status: newStock === 0 ? ProductStatus.OUT_OF_STOCK : ProductStatus.ACTIVE,
           },
           select: { id: true, name: true, sku: true, unit: true, stock: true },
         });
+        if (!updated) {
+          throw new BadRequestException(`Stock changed for "${p.name}". Refresh and retry.`);
+        }
 
         await tx.stockMovement.create({
           data: {
@@ -542,15 +553,7 @@ export class BillingService {
         take: limit,
         orderBy: { createdAt: 'desc' },
         include: {
-          customer: {
-            select: {
-              id: true,
-              name: true,
-              phone: true,
-              type: true,
-              customerCode: true,
-            },
-          },
+          customer: { select: invoiceCustomerSelect },
           eventOrder: { select: { eventNumber: true, eventName: true } },
           items: {
             include: { product: { select: { name: true, sku: true } } },
@@ -1994,6 +1997,7 @@ export class BillingService {
       taxableAmount: number;
       discount: number;
       gstEnabled: boolean;
+      gstRate: number;
       cgst: number;
       sgst: number;
       totalAmount: number;
@@ -2012,7 +2016,7 @@ export class BillingService {
         walkInPhone: p.customerId ? null : (p.customerPhone ?? null),
         invoiceType: p.customerId ? InvoiceType.SALE : InvoiceType.WALK_IN,
         gstEnabled: p.gstEnabled,
-        gstRate: p.gstEnabled ? 18 : 0,
+        gstRate: p.gstEnabled ? p.gstRate : 0,
         notes: `Event ${p.eventNumber} - ${p.eventName}${
           p.discount > 0 ? ` (discount ₹${p.discount})` : ''
         }`,
@@ -2191,7 +2195,7 @@ export class BillingService {
     const where: Prisma.ProductWhereInput = {
       companyId,
       status: 'ACTIVE',
-      stock: { gt: 0 },
+      stock: { gt: this.prisma.product.fields.reserved },
       category: {
         name: 'Finished Goods',
       },
