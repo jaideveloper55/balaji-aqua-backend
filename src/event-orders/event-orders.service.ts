@@ -8,6 +8,7 @@ import { CreateEventOrderDto } from './dto/create-event-order.dto';
 import {
   EventOrderStatus,
   EventPaymentStatus,
+  InvoiceStatus,
   MovementSource,
   MovementType,
   PaymentMode,
@@ -23,6 +24,7 @@ import { RecordEventPaymentDto } from './dto/record-payment.dto';
 import { CancelEventOrderDto } from './dto/cancel-event-order.dto';
 import { BillingService } from '../billing/billing.service'; // adjust path if needed
 import { companyGstRate } from '../billing/company-gst';
+import { rebuildCustomerLedger } from '../billing/customer-ledger';
 
 @Injectable()
 export class EventOrdersService {
@@ -397,7 +399,10 @@ export class EventOrdersService {
 
   //  UPDATE EVENT ORDER
   async update(id: string, dto: UpdateEventOrderDto, companyId: string) {
-    const existing = await this.prisma.eventOrder.findFirst({
+    await this.checkCustomer(companyId, dto.customerId);
+    return this.prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+    const existing = await tx.eventOrder.findFirst({
       where: { id, companyId },
     });
     if (!existing) throw new NotFoundException(`Event order ${id} not found`);
@@ -411,14 +416,55 @@ export class EventOrdersService {
       );
     }
 
-    await this.checkCustomer(companyId, dto.customerId);
-    return this.prisma.eventOrder.update({
+    const pricingChanged = dto.gstEnabled != null || dto.discount != null;
+    const pricing: Prisma.EventOrderUncheckedUpdateInput = {};
+    if (pricingChanged) {
+      const discount = dto.discount ?? existing.discount;
+      const gstEnabled = dto.gstEnabled ?? existing.gstEnabled;
+      if (discount > existing.subtotal) {
+        throw new BadRequestException('Discount cannot exceed the subtotal');
+      }
+      const taxableAmount = existing.subtotal - discount;
+      const cgst = gstEnabled
+        ? +(taxableAmount * existing.gstRate / 200).toFixed(2) : 0;
+      const sgst = cgst;
+      const totalAmount = +(taxableAmount + cgst + sgst).toFixed(2);
+      // Preserve money already received. A negative balance records an
+      // overpayment after a pricing edit; it does not issue a refund.
+      const balanceDue = +(totalAmount - existing.advancePaid).toFixed(2);
+      Object.assign(pricing, { discount, gstEnabled, cgst, sgst, totalAmount, balanceDue,
+        paymentStatus: balanceDue <= 0 ? EventPaymentStatus.PAID
+          : existing.advancePaid > 0 ? EventPaymentStatus.PARTIAL : EventPaymentStatus.UNPAID });
+
+      await tx.$queryRaw`SELECT id FROM invoices WHERE "eventOrderId" = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+      const invoice = await tx.invoice.findFirst({ where: { eventOrderId: id, companyId } });
+      if (invoice && invoice.status !== InvoiceStatus.CANCELLED) {
+        await tx.invoice.update({ where: { id: invoice.id }, data: {
+          subtotal: taxableAmount, gstEnabled, gstRate: gstEnabled ? existing.gstRate : 0,
+          cgst, sgst, totalAmount, balanceDue: +(totalAmount - invoice.paidAmount).toFixed(2),
+          status: totalAmount <= invoice.paidAmount ? InvoiceStatus.PAID
+            : invoice.paidAmount > 0 ? InvoiceStatus.PARTIAL : InvoiceStatus.CONFIRMED,
+        } });
+        if (invoice.customerId) {
+          const customer = await tx.customer.update({ where: { id: invoice.customerId },
+            data: { outstandingBalance: { increment: +(totalAmount - invoice.totalAmount).toFixed(2) } },
+            select: { outstandingBalance: true } });
+          await tx.customerLedger.updateMany({ where: { companyId, customerId: invoice.customerId,
+            entryType: 'INVOICE', referenceNo: invoice.invoiceNumber },
+            data: { debitAmount: totalAmount, cgst, sgst } });
+          await rebuildCustomerLedger(tx, companyId, invoice.customerId, customer.outstandingBalance);
+        }
+      }
+    }
+    return tx.eventOrder.update({
       where: { id },
       data: {
         ...dto,
+        ...pricing,
         gstRate: existing.gstRate,
         eventDate: dto.eventDate ? new Date(dto.eventDate) : undefined,
       },
+    });
     });
   }
 
