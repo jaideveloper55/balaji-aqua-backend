@@ -53,7 +53,7 @@ export class PettyCashController {
   }
 
   @Post('add')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Add cash to petty cash box (IN)' })
   @ApiResponse({ status: 201, description: 'Cash added, balance updated' })
@@ -62,7 +62,7 @@ export class PettyCashController {
   }
 
   @Post('spend')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Spend cash from petty cash box (OUT)' })
   @ApiResponse({
@@ -75,7 +75,7 @@ export class PettyCashController {
   }
 
   @Patch('reconcile')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reconcile all petty cash transactions up to now' })
   @ApiResponse({ status: 200, description: '{ message, reconciledTill }' })

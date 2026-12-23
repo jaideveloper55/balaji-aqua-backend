@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   DashboardSummaryDto,
@@ -6,6 +6,20 @@ import {
   DueCustomerDto,
   StockRowDto,
 } from './dto/dashboard-summary.dto';
+import { SalesTrendDto, SalesTrendQueryDto } from './dto/sales-trend.dto';
+import {
+  formatBillingDate,
+  resolveBillingDateRange,
+} from '../billing/billing-date-range';
+import {
+  addDays,
+  buildTrendBuckets,
+  daysBetween,
+  defaultGroupBy,
+} from './sales-trend-buckets';
+
+/** A trend this long is ~13 monthly points; longer asks are refused. */
+const MAX_TREND_DAYS = 400;
 
 interface AsOfBalance {
   balance: number;
@@ -16,57 +30,79 @@ interface AsOfBalance {
 export class DashboardService {
   constructor(private readonly prisma: PrismaService) {}
 
-  // Reconstructs every customer's outstanding balance AS OF a specific
-  // date, using the Invoice and Payment tables directly — both are
-  // permanent, dated records, so this is real point-in-time accounting
-  // (sum of invoices minus sum of payments up to a cutoff), not a guess.
+  // Every customer's outstanding balance AS OF a date: today's saved balance
+  // with everything dated after the cutoff undone. Starting from the saved
+  // balance is what brings in opening dues, which have no invoice.
   // This single map feeds the KPI card, the risk donut, AND the
-  // "Customers with Dues" list below — one source of truth, so none of
-  // them can ever disagree with each other again.
+  // "Customers with Dues" list below, so none of them can disagree.
   private async getAsOfBalances(
     companyId: string,
     asOfDate: Date,
   ): Promise<Map<string, AsOfBalance>> {
-    const [invoiceSums, paymentSums] = await Promise.all([
-      this.prisma.invoice.groupBy({
-        by: ['customerId'],
-        where: {
-          companyId,
-          customerId: { not: null },
-          invoiceDate: { lte: asOfDate },
-          status: { not: 'CANCELLED' },
-        },
-        _sum: { totalAmount: true },
-        _min: { invoiceDate: true },
-      }),
-      this.prisma.payment.groupBy({
-        by: ['customerId'],
-        where: { companyId, paymentDate: { lte: asOfDate } },
-        _sum: { amount: true },
-      }),
-    ]);
+    const invoiceWhere = {
+      companyId,
+      customerId: { not: null },
+      status: { not: 'CANCELLED' as const },
+    };
+    const upTo = { lte: asOfDate };
+    const after = { gt: asOfDate };
+    const [customers, invoicesUpTo, invoicesAfter, paidUpTo, paidAfter] =
+      await Promise.all([
+        this.prisma.customer.findMany({
+          where: { companyId },
+          select: { id: true, outstandingBalance: true, createdAt: true },
+        }),
+        this.prisma.invoice.groupBy({
+          by: ['customerId'],
+          where: { ...invoiceWhere, invoiceDate: upTo },
+          _sum: { totalAmount: true },
+          _min: { invoiceDate: true },
+        }),
+        this.prisma.invoice.groupBy({
+          by: ['customerId'],
+          where: { ...invoiceWhere, invoiceDate: after },
+          _sum: { totalAmount: true },
+        }),
+        this.prisma.payment.groupBy({
+          by: ['customerId'],
+          where: { companyId, paymentDate: upTo },
+          _sum: { amount: true },
+        }),
+        this.prisma.payment.groupBy({
+          by: ['customerId'],
+          where: { companyId, paymentDate: after },
+          _sum: { amount: true },
+        }),
+      ]);
 
-    const balances = new Map<string, AsOfBalance>();
-    for (const row of invoiceSums) {
-      if (!row.customerId) continue;
-      balances.set(row.customerId, {
-        balance: row._sum.totalAmount ?? 0,
-        oldestInvoiceDate: row._min.invoiceDate,
-      });
-    }
-    for (const row of paymentSums) {
-      if (!row.customerId) continue;
-      const existing = balances.get(row.customerId);
-      if (existing) {
-        existing.balance -= row._sum.amount ?? 0;
-      } else {
-        balances.set(row.customerId, {
-          balance: -(row._sum.amount ?? 0),
-          oldestInvoiceDate: null,
-        });
-      }
-    }
-    return balances;
+    const billed = (rows: typeof invoicesAfter) =>
+      new Map(rows.map((r) => [r.customerId, r._sum.totalAmount ?? 0]));
+    const paid = (rows: typeof paidAfter) =>
+      new Map(rows.map((r) => [r.customerId, r._sum.amount ?? 0]));
+    const billedUpTo = billed(invoicesUpTo);
+    const billedAfter = billed(invoicesAfter);
+    const paidUpToMap = paid(paidUpTo);
+    const paidAfterMap = paid(paidAfter);
+    const oldest = new Map(
+      invoicesUpTo.map((r) => [r.customerId, r._min.invoiceDate]),
+    );
+
+    return new Map(
+      customers.map((c) => [
+        c.id,
+        {
+          balance:
+            c.createdAt <= asOfDate
+              ? c.outstandingBalance -
+                (billedAfter.get(c.id) ?? 0) +
+                (paidAfterMap.get(c.id) ?? 0)
+              : // Added after the cutoff: only back-dated bills count, the
+                // opening dues did not exist yet.
+                (billedUpTo.get(c.id) ?? 0) - (paidUpToMap.get(c.id) ?? 0),
+          oldestInvoiceDate: oldest.get(c.id) ?? null,
+        },
+      ]),
+    );
   }
 
   async getSummary(
@@ -75,19 +111,20 @@ export class DashboardService {
     dateTo?: string,
   ): Promise<DashboardSummaryDto> {
     const now = new Date();
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-    );
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
     const isCustomRange = !!(dateFrom || dateTo);
 
-    const periodStart = dateFrom ? new Date(dateFrom) : startOfToday;
-    const periodEnd = dateTo
-      ? new Date(new Date(dateTo).getTime() + 24 * 60 * 60 * 1000 - 1)
-      : now;
+    // Business days run midnight to midnight India time, the same as the
+    // billing reports — whatever timezone the API server itself runs in.
+    const today = resolveBillingDateRange({}, now);
+    const range = isCustomRange
+      ? resolveBillingDateRange({ dateFrom, dateTo }, now)
+      : null;
+    const periodStart = range ? range.start : today.start;
+    const periodEnd = range ? range.end : now;
+    const startOfMonth = resolveBillingDateRange(
+      { date: `${formatBillingDate(now).slice(0, 7)}-01` },
+      now,
+    ).start;
 
     const [
       todayPayments,
@@ -141,9 +178,14 @@ export class DashboardService {
       this.prisma.product.count({
         where: { companyId, stock: { lte: 0 }, status: { not: 'ARCHIVED' } },
       }),
-      // 8) Billed within the period
+      // 8) Billed within the period (cancelled invoices excluded, as in
+      // the billing reports)
       this.prisma.invoice.aggregate({
-        where: { companyId, invoiceDate: { gte: periodStart, lte: periodEnd } },
+        where: {
+          companyId,
+          invoiceDate: { gte: periodStart, lte: periodEnd },
+          status: { not: 'CANCELLED' },
+        },
         _sum: { totalAmount: true },
         _count: true,
       }),
@@ -262,8 +304,8 @@ export class DashboardService {
         outOfStockCount,
       },
       period: {
-        from: periodStart.toISOString().slice(0, 10),
-        to: periodEnd.toISOString().slice(0, 10),
+        from: range ? range.from : today.from,
+        to: range ? range.to : today.to,
         isCustomRange,
       },
       paymentMode,
@@ -271,5 +313,83 @@ export class DashboardService {
       dueCustomers,
       stockRows,
     };
+  }
+
+  // Billed vs collected per day / week / month for the dashboard chart.
+  // Two grouped queries (one per table) regardless of range length, instead
+  // of one full summary per point.
+  async getSalesTrend(
+    companyId: string,
+    query: SalesTrendQueryDto,
+  ): Promise<SalesTrendDto> {
+    const range = resolveBillingDateRange({
+      dateFrom: query.dateFrom,
+      dateTo: query.dateTo,
+    });
+    if (daysBetween(range.from, range.to) > MAX_TREND_DAYS) {
+      throw new BadRequestException(
+        `Please choose a range of at most ${MAX_TREND_DAYS} days for the sales chart.`,
+      );
+    }
+    const groupBy = query.groupBy ?? defaultGroupBy(range.from, range.to);
+
+    // Columns are UTC timestamps without a zone: convert to India time
+    // before taking the date, so each sale lands on its business day.
+    const start = range.start.toISOString();
+    const end = range.end.toISOString();
+    const [invoiceDays, paymentDays] = await Promise.all([
+      this.prisma.$queryRaw<
+        { day: string; billed: number; invoices: number }[]
+      >`
+        SELECT to_char(("invoiceDate" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day,
+               COALESCE(SUM("totalAmount"), 0)::float8 AS billed,
+               COUNT(*)::int AS invoices
+        FROM "invoices"
+        WHERE "companyId" = ${companyId}
+          AND "invoiceDate" >= (${start}::timestamptz AT TIME ZONE 'UTC')
+          AND "invoiceDate" <= (${end}::timestamptz AT TIME ZONE 'UTC')
+          AND "status" <> 'CANCELLED'
+        GROUP BY 1
+      `,
+      this.prisma.$queryRaw<{ day: string; collected: number }[]>`
+        SELECT to_char(("paymentDate" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day,
+               COALESCE(SUM("amount"), 0)::float8 AS collected
+        FROM "payments"
+        WHERE "companyId" = ${companyId}
+          AND "paymentDate" >= (${start}::timestamptz AT TIME ZONE 'UTC')
+          AND "paymentDate" <= (${end}::timestamptz AT TIME ZONE 'UTC')
+        GROUP BY 1
+      `,
+    ]);
+
+    const billedByDay = new Map(invoiceDays.map((r) => [r.day, r]));
+    const collectedByDay = new Map(
+      paymentDays.map((r) => [r.day, r.collected]),
+    );
+    const round = (n: number) => Math.round(n * 100) / 100;
+
+    const points = buildTrendBuckets(range.from, range.to, groupBy).map(
+      (bucket) => {
+        let billed = 0;
+        let collected = 0;
+        let invoices = 0;
+        for (let day = bucket.from; day <= bucket.to; ) {
+          const inv = billedByDay.get(day);
+          billed += inv?.billed ?? 0;
+          invoices += inv?.invoices ?? 0;
+          collected += collectedByDay.get(day) ?? 0;
+          day = addDays(day, 1);
+        }
+        return {
+          from: bucket.from,
+          to: bucket.to,
+          billed: round(billed),
+          collected: round(collected),
+          invoices,
+        };
+      },
+    );
+
+    return { groupBy, from: range.from, to: range.to, points };
   }
 }

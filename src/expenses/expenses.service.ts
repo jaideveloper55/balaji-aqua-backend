@@ -6,47 +6,6 @@ import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpenseDto } from './dto/query-expense.dto';
 
-function calculateNextDueDate(currentDue: Date, frequency: string): Date {
-  const next = new Date(currentDue);
-
-  switch (frequency.toUpperCase()) {
-    case 'DAILY':
-      next.setDate(next.getDate() + 1);
-      break;
-
-    case 'WEEKLY':
-      next.setDate(next.getDate() + 7);
-      break;
-
-    case 'BIWEEKLY':
-    case 'BI_WEEKLY':
-      next.setDate(next.getDate() + 14);
-      break;
-
-    case 'MONTHLY':
-      next.setMonth(next.getMonth() + 1);
-      break;
-
-    case 'QUARTERLY':
-      next.setMonth(next.getMonth() + 3);
-      break;
-
-    case 'YEARLY':
-    case 'ANNUAL':
-      next.setFullYear(next.getFullYear() + 1);
-      break;
-
-    default:
-      console.warn(
-        `calculateNextDueDate: unknown frequency "${frequency}", defaulting to MONTHLY`,
-      );
-      next.setMonth(next.getMonth() + 1);
-      break;
-  }
-
-  return next;
-}
-
 @Injectable()
 export class ExpensesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -267,41 +226,16 @@ export class ExpensesService {
       },
     });
 
-    // 3. When a recurring-generated expense is marked PAID, advance the
-    //    recurring schedule's `nextDue` so it stops showing as overdue.
-    //
-    //    WHY: RecurringExpense is a SCHEDULE ("charge ₹700 every month for wifi").
-    //    Paying the expense updates the Expense table only. The schedule must
-    //    also advance its `nextDue` — otherwise it keeps showing "Overdue by 1 day"
-    //    even after you've paid it.
-    //
+    // 3. Remember when a recurring expense was last paid. `nextDue` is NOT
+    //    touched here: the daily job already moved it to the next period when it
+    //    generated this expense, so moving it again would skip a period.
     const isNowPaid = dto.status === 'PAID' && existing.status !== 'PAID';
 
-    // Only advance the schedule if:
-    //   a) expense was just marked PAID (not already paid)
-    //   b) expense was generated from a recurring schedule (recurringId is set)
     if (isNowPaid && existing.recurringId) {
-      const schedule = await this.prisma.recurringExpense.findUnique({
-        where: { id: existing.recurringId }, // ✅ recurringId (not recurringExpenseId)
+      await this.prisma.recurringExpense.updateMany({
+        where: { id: existing.recurringId, companyId },
+        data: { lastPaidAt: new Date(), lastPaidAmount: updated.amount },
       });
-
-      if (schedule) {
-        // Advance to the next period based on frequency
-        // e.g. MONTHLY: Aug 7 → Sep 7
-        const nextDue = calculateNextDueDate(
-          schedule.nextDue, // ✅ nextDue (not nextDueDate)
-          schedule.frequency,
-        );
-
-        await this.prisma.recurringExpense.update({
-          where: { id: schedule.id },
-          data: {
-            nextDue,
-            lastPaidAt: new Date(),
-            lastPaidAmount: updated.amount,
-          },
-        });
-      }
     }
 
     return updated;

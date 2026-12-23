@@ -2,6 +2,8 @@ import { Controller, Get, Post, Body, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 
+import { Role } from '@prisma/client';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import { InventoryService } from 'src/inventory/Inventory.service';
 import {
   MovementHistoryQueryDto,
@@ -45,6 +47,7 @@ export class InventoryController {
   }
 
   @Post('stock-in')
+  @Roles(Role.ADMIN, Role.STAFF)
   stockIn(
     @Body() dto: StockInDto,
     @CurrentCompany() companyId: string,
@@ -54,6 +57,7 @@ export class InventoryController {
   }
 
   @Post('stock-out')
+  @Roles(Role.ADMIN, Role.STAFF)
   stockOut(
     @Body() dto: StockOutDto,
     @CurrentCompany() companyId: string,
@@ -63,6 +67,7 @@ export class InventoryController {
   }
 
   @Post('adjust')
+  @Roles(Role.ADMIN, Role.STAFF)
   adjust(
     @Body() dto: AdjustStockDto,
     @CurrentCompany() companyId: string,

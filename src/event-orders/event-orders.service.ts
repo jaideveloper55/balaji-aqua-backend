@@ -39,7 +39,8 @@ export class EventOrdersService {
       where: { id: customerId, companyId },
       select: { id: true },
     });
-    if (!customer) throw new NotFoundException('Customer not found in this company');
+    if (!customer)
+      throw new NotFoundException('Customer not found in this company');
   }
 
   //  CREATE EVENT ORDER
@@ -74,30 +75,32 @@ export class EventOrdersService {
     }
 
     let subtotal = 0;
-    const itemsData = await Promise.all(dto.items.map(async (item) => {
-      const product = productMap.get(item.productId)!;
-      // Resolve customer pricing on the server so event orders use the same
-      // active special price as POS. The billing lookup falls back to basePrice.
-      const unitPrice = dto.customerId
-        ? await this.billing.getCustomerPrice(
-            dto.customerId,
-            item.productId,
-            companyId,
-          )
-        : item.unitPrice;
-      const lineTotal = item.quantity * unitPrice;
-      subtotal += lineTotal;
-      return {
-        productId: item.productId,
-        productName: product.name,
-        sku: product.sku,
-        unit: product.unit,
-        quantity: item.quantity,
-        unitPrice,
-        lineTotal,
-        companyId,
-      };
-    }));
+    const itemsData = await Promise.all(
+      dto.items.map(async (item) => {
+        const product = productMap.get(item.productId)!;
+        // Resolve customer pricing on the server so event orders use the same
+        // active special price as POS. The billing lookup falls back to basePrice.
+        const unitPrice = dto.customerId
+          ? await this.billing.getCustomerPrice(
+              dto.customerId,
+              item.productId,
+              companyId,
+            )
+          : item.unitPrice;
+        const lineTotal = item.quantity * unitPrice;
+        subtotal += lineTotal;
+        return {
+          productId: item.productId,
+          productName: product.name,
+          sku: product.sku,
+          unit: product.unit,
+          quantity: item.quantity,
+          unitPrice,
+          lineTotal,
+          companyId,
+        };
+      }),
+    );
     const discount = dto.discount ?? 0;
     const taxableAmount = subtotal - discount;
     const gstRate = await companyGstRate(this.prisma, companyId);
@@ -105,7 +108,7 @@ export class EventOrdersService {
     let cgst = 0;
     let sgst = 0;
     if (dto.gstEnabled) {
-      cgst = +(taxableAmount * gstRate / 200).toFixed(2);
+      cgst = +((taxableAmount * gstRate) / 200).toFixed(2);
       sgst = cgst;
     }
 
@@ -186,10 +189,18 @@ export class EventOrdersService {
       for (const item of dto.items) {
         const product = productMap.get(item.productId)!;
         const { count } = await tx.product.updateMany({
-          where: { id: product.id, companyId, stock: product.stock, reserved: product.reserved },
+          where: {
+            id: product.id,
+            companyId,
+            stock: product.stock,
+            reserved: product.reserved,
+          },
           data: { reserved: { increment: item.quantity } },
         });
-        if (!count) throw new BadRequestException(`Stock changed for "${product.name}". Refresh and retry.`);
+        if (!count)
+          throw new BadRequestException(
+            `Stock changed for "${product.name}". Refresh and retry.`,
+          );
       }
 
       // Invoice for the Billing module (no stock movement)
@@ -401,70 +412,113 @@ export class EventOrdersService {
   async update(id: string, dto: UpdateEventOrderDto, companyId: string) {
     await this.checkCustomer(companyId, dto.customerId);
     return this.prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
-    const existing = await tx.eventOrder.findFirst({
-      where: { id, companyId },
-    });
-    if (!existing) throw new NotFoundException(`Event order ${id} not found`);
+      await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+      const existing = await tx.eventOrder.findFirst({
+        where: { id, companyId },
+      });
+      if (!existing) throw new NotFoundException(`Event order ${id} not found`);
 
-    if (
-      existing.status === EventOrderStatus.CANCELLED ||
-      existing.status === EventOrderStatus.COMPLETED
-    ) {
-      throw new BadRequestException(
-        `Cannot update event in ${existing.status} status`,
-      );
-    }
-
-    const pricingChanged = dto.gstEnabled != null || dto.discount != null;
-    const pricing: Prisma.EventOrderUncheckedUpdateInput = {};
-    if (pricingChanged) {
-      const discount = dto.discount ?? existing.discount;
-      const gstEnabled = dto.gstEnabled ?? existing.gstEnabled;
-      if (discount > existing.subtotal) {
-        throw new BadRequestException('Discount cannot exceed the subtotal');
+      if (
+        existing.status === EventOrderStatus.CANCELLED ||
+        existing.status === EventOrderStatus.COMPLETED
+      ) {
+        throw new BadRequestException(
+          `Cannot update event in ${existing.status} status`,
+        );
       }
-      const taxableAmount = existing.subtotal - discount;
-      const cgst = gstEnabled
-        ? +(taxableAmount * existing.gstRate / 200).toFixed(2) : 0;
-      const sgst = cgst;
-      const totalAmount = +(taxableAmount + cgst + sgst).toFixed(2);
-      // Preserve money already received. A negative balance records an
-      // overpayment after a pricing edit; it does not issue a refund.
-      const balanceDue = +(totalAmount - existing.advancePaid).toFixed(2);
-      Object.assign(pricing, { discount, gstEnabled, cgst, sgst, totalAmount, balanceDue,
-        paymentStatus: balanceDue <= 0 ? EventPaymentStatus.PAID
-          : existing.advancePaid > 0 ? EventPaymentStatus.PARTIAL : EventPaymentStatus.UNPAID });
 
-      await tx.$queryRaw`SELECT id FROM invoices WHERE "eventOrderId" = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
-      const invoice = await tx.invoice.findFirst({ where: { eventOrderId: id, companyId } });
-      if (invoice && invoice.status !== InvoiceStatus.CANCELLED) {
-        await tx.invoice.update({ where: { id: invoice.id }, data: {
-          subtotal: taxableAmount, gstEnabled, gstRate: gstEnabled ? existing.gstRate : 0,
-          cgst, sgst, totalAmount, balanceDue: +(totalAmount - invoice.paidAmount).toFixed(2),
-          status: totalAmount <= invoice.paidAmount ? InvoiceStatus.PAID
-            : invoice.paidAmount > 0 ? InvoiceStatus.PARTIAL : InvoiceStatus.CONFIRMED,
-        } });
-        if (invoice.customerId) {
-          const customer = await tx.customer.update({ where: { id: invoice.customerId },
-            data: { outstandingBalance: { increment: +(totalAmount - invoice.totalAmount).toFixed(2) } },
-            select: { outstandingBalance: true } });
-          await tx.customerLedger.updateMany({ where: { companyId, customerId: invoice.customerId,
-            entryType: 'INVOICE', referenceNo: invoice.invoiceNumber },
-            data: { debitAmount: totalAmount, cgst, sgst } });
-          await rebuildCustomerLedger(tx, companyId, invoice.customerId, customer.outstandingBalance);
+      const pricingChanged = dto.gstEnabled != null || dto.discount != null;
+      const pricing: Prisma.EventOrderUncheckedUpdateInput = {};
+      if (pricingChanged) {
+        const discount = dto.discount ?? existing.discount;
+        const gstEnabled = dto.gstEnabled ?? existing.gstEnabled;
+        if (discount > existing.subtotal) {
+          throw new BadRequestException('Discount cannot exceed the subtotal');
+        }
+        const taxableAmount = existing.subtotal - discount;
+        const cgst = gstEnabled
+          ? +((taxableAmount * existing.gstRate) / 200).toFixed(2)
+          : 0;
+        const sgst = cgst;
+        const totalAmount = +(taxableAmount + cgst + sgst).toFixed(2);
+        // Preserve money already received. A negative balance records an
+        // overpayment after a pricing edit; it does not issue a refund.
+        const balanceDue = +(totalAmount - existing.advancePaid).toFixed(2);
+        Object.assign(pricing, {
+          discount,
+          gstEnabled,
+          cgst,
+          sgst,
+          totalAmount,
+          balanceDue,
+          paymentStatus:
+            balanceDue <= 0
+              ? EventPaymentStatus.PAID
+              : existing.advancePaid > 0
+                ? EventPaymentStatus.PARTIAL
+                : EventPaymentStatus.UNPAID,
+        });
+
+        await tx.$queryRaw`SELECT id FROM invoices WHERE "eventOrderId" = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+        const invoice = await tx.invoice.findFirst({
+          where: { eventOrderId: id, companyId },
+        });
+        if (invoice && invoice.status !== InvoiceStatus.CANCELLED) {
+          await tx.invoice.update({
+            where: { id: invoice.id },
+            data: {
+              subtotal: taxableAmount,
+              gstEnabled,
+              gstRate: gstEnabled ? existing.gstRate : 0,
+              cgst,
+              sgst,
+              totalAmount,
+              balanceDue: +(totalAmount - invoice.paidAmount).toFixed(2),
+              status:
+                totalAmount <= invoice.paidAmount
+                  ? InvoiceStatus.PAID
+                  : invoice.paidAmount > 0
+                    ? InvoiceStatus.PARTIAL
+                    : InvoiceStatus.CONFIRMED,
+            },
+          });
+          if (invoice.customerId) {
+            const customer = await tx.customer.update({
+              where: { id: invoice.customerId },
+              data: {
+                outstandingBalance: {
+                  increment: +(totalAmount - invoice.totalAmount).toFixed(2),
+                },
+              },
+              select: { outstandingBalance: true },
+            });
+            await tx.customerLedger.updateMany({
+              where: {
+                companyId,
+                customerId: invoice.customerId,
+                entryType: 'INVOICE',
+                referenceNo: invoice.invoiceNumber,
+              },
+              data: { debitAmount: totalAmount, cgst, sgst },
+            });
+            await rebuildCustomerLedger(
+              tx,
+              companyId,
+              invoice.customerId,
+              customer.outstandingBalance,
+            );
+          }
         }
       }
-    }
-    return tx.eventOrder.update({
-      where: { id },
-      data: {
-        ...dto,
-        ...pricing,
-        gstRate: existing.gstRate,
-        eventDate: dto.eventDate ? new Date(dto.eventDate) : undefined,
-      },
-    });
+      return tx.eventOrder.update({
+        where: { id },
+        data: {
+          ...dto,
+          ...pricing,
+          gstRate: existing.gstRate,
+          eventDate: dto.eventDate ? new Date(dto.eventDate) : undefined,
+        },
+      });
     });
   }
 
@@ -472,7 +526,11 @@ export class EventOrdersService {
 
   // Lock the order before reading its reservation flag. Delivery, cancellation
   // and deletion must not each consume the same reservation.
-  private async lockOrder(tx: Prisma.TransactionClient, id: string, companyId: string) {
+  private async lockOrder(
+    tx: Prisma.TransactionClient,
+    id: string,
+    companyId: string,
+  ) {
     await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
     const event = await tx.eventOrder.findFirst({
       where: { id, companyId },
@@ -481,23 +539,34 @@ export class EventOrdersService {
     if (!event) throw new NotFoundException(`Event order ${id} not found`);
     if (
       !event.reservationReleased &&
-      (event.status === EventOrderStatus.DELIVERED || event.status === EventOrderStatus.COMPLETED)
+      (event.status === EventOrderStatus.DELIVERED ||
+        event.status === EventOrderStatus.COMPLETED)
     ) {
-      throw new BadRequestException('Previously fulfilled order has an unreconciled reservation.');
+      throw new BadRequestException(
+        'Previously fulfilled order has an unreconciled reservation.',
+      );
     }
     return event;
   }
 
   private async releaseItems(
-    tx: Prisma.TransactionClient, companyId: string,
+    tx: Prisma.TransactionClient,
+    companyId: string,
     items: { productId: string; productName: string; quantity: number }[],
   ) {
     for (const item of items) {
       const { count } = await tx.product.updateMany({
-        where: { id: item.productId, companyId, reserved: { gte: item.quantity } },
+        where: {
+          id: item.productId,
+          companyId,
+          reserved: { gte: item.quantity },
+        },
         data: { reserved: { decrement: item.quantity } },
       });
-      if (!count) throw new BadRequestException(`Reservation mismatch for "${item.productName}".`);
+      if (!count)
+        throw new BadRequestException(
+          `Reservation mismatch for "${item.productName}".`,
+        );
     }
   }
 
@@ -508,20 +577,28 @@ export class EventOrdersService {
     userId: string,
   ) {
     if (newStatus === EventOrderStatus.CANCELLED) {
-      throw new BadRequestException('Use the cancellation endpoint to release reserved stock.');
+      throw new BadRequestException(
+        'Use the cancellation endpoint to release reserved stock.',
+      );
     }
     return this.prisma.$transaction(async (tx) => {
       const existing = await this.lockOrder(tx, id, companyId);
       if (existing.status === EventOrderStatus.CANCELLED) {
-        throw new BadRequestException('Cannot change status of a cancelled event');
+        throw new BadRequestException(
+          'Cannot change status of a cancelled event',
+        );
       }
-      const fulfilled = newStatus === EventOrderStatus.DELIVERED || newStatus === EventOrderStatus.COMPLETED;
+      const fulfilled =
+        newStatus === EventOrderStatus.DELIVERED ||
+        newStatus === EventOrderStatus.COMPLETED;
       if (fulfilled && !existing.reservationReleased) {
         for (const item of existing.items) {
           const [updatedProduct] = await tx.product.updateManyAndReturn({
             where: {
-              id: item.productId, companyId,
-              stock: { gte: item.quantity }, reserved: { gte: item.quantity },
+              id: item.productId,
+              companyId,
+              stock: { gte: item.quantity },
+              reserved: { gte: item.quantity },
             },
             data: {
               stock: { decrement: item.quantity },
@@ -530,7 +607,9 @@ export class EventOrdersService {
             select: { stock: true },
           });
           if (!updatedProduct) {
-            throw new BadRequestException(`Cannot deliver "${item.productName}": need ${item.quantity} units both on hand and reserved.`);
+            throw new BadRequestException(
+              `Cannot deliver "${item.productName}": need ${item.quantity} units both on hand and reserved.`,
+            );
           }
 
           await tx.stockMovement.create({
@@ -554,11 +633,13 @@ export class EventOrdersService {
             },
           });
         }
-
       }
       return tx.eventOrder.update({
         where: { id },
-        data: { status: newStatus, reservationReleased: fulfilled || existing.reservationReleased },
+        data: {
+          status: newStatus,
+          reservationReleased: fulfilled || existing.reservationReleased,
+        },
       });
     });
   }
@@ -573,8 +654,10 @@ export class EventOrdersService {
   ) {
     return this.prisma.$transaction(async (tx) => {
       const existing = await this.lockOrder(tx, id, companyId);
-      if (existing.status === EventOrderStatus.CANCELLED) throw new BadRequestException('Event is already cancelled');
-      if (existing.status === EventOrderStatus.COMPLETED) throw new BadRequestException('Cannot cancel a completed event');
+      if (existing.status === EventOrderStatus.CANCELLED)
+        throw new BadRequestException('Event is already cancelled');
+      if (existing.status === EventOrderStatus.COMPLETED)
+        throw new BadRequestException('Cannot cancel a completed event');
       // 1. Release reserved stock ONLY if not yet delivered
       if (!existing.reservationReleased) {
         await this.releaseItems(tx, companyId, existing.items);
@@ -605,23 +688,6 @@ export class EventOrdersService {
     companyId: string,
     userId: string,
   ) {
-    const existing = await this.prisma.eventOrder.findFirst({
-      where: { id, companyId },
-    });
-    if (!existing) throw new NotFoundException(`Event order ${id} not found`);
-
-    if (existing.status === EventOrderStatus.CANCELLED) {
-      throw new BadRequestException(
-        'Cannot record payment on a cancelled event',
-      );
-    }
-
-    if (dto.amount > existing.balanceDue) {
-      throw new BadRequestException(
-        `Payment amount (${dto.amount}) exceeds balance due (${existing.balanceDue})`,
-      );
-    }
-
     const reference = dto.referenceId?.trim();
     if (dto.paymentMode !== PaymentMode.CASH && !reference) {
       throw new BadRequestException(
@@ -630,6 +696,26 @@ export class EventOrdersService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // Lock the order first so a concurrent pricing edit cannot change the
+      // total between this read and the balance written below.
+      await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+      const existing = await tx.eventOrder.findFirst({
+        where: { id, companyId },
+      });
+      if (!existing) throw new NotFoundException(`Event order ${id} not found`);
+
+      if (existing.status === EventOrderStatus.CANCELLED) {
+        throw new BadRequestException(
+          'Cannot record payment on a cancelled event',
+        );
+      }
+
+      if (dto.amount > existing.balanceDue) {
+        throw new BadRequestException(
+          `Payment amount (${dto.amount}) exceeds balance due (${existing.balanceDue})`,
+        );
+      }
+
       // 1. Create the payment record
       const paymentNumber = await generateEventPaymentNumber(tx, companyId);
       const payment = await tx.eventOrderPayment.create({

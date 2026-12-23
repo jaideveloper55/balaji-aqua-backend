@@ -40,10 +40,21 @@ describe('Missed bill creation', () => {
       status: InvoiceStatus.CONFIRMED,
     };
     const tx = {
+      $queryRaw: jest.fn(),
       invoice: {
-        findFirst: jest
-          .fn()
-          .mockResolvedValue({ invoiceNumber: 'INV-20261123-002' }),
+        // By id: the bill being paid. Otherwise: the last number used.
+        findFirst: jest.fn(({ where }: { where: { id?: string } }) =>
+          Promise.resolve(
+            where.id
+              ? {
+                  ...invoice,
+                  customerId,
+                  paidAmount: 0,
+                  balanceDue: invoiceAmount,
+                }
+              : { invoiceNumber: 'INV-20261123-002' },
+          ),
+        ),
         create: jest.fn(({ data }: { data: Record<string, unknown> }) =>
           Promise.resolve({ ...invoice, ...data }),
         ),
@@ -414,16 +425,23 @@ describe('Missed bill creation', () => {
         }),
       }),
     );
-    expect(tx.customerLedger.create).toHaveBeenLastCalledWith({
-      data: expect.objectContaining({
-        entryType: 'PAYMENT',
-        creditAmount: 5,
-        entryDate: selectedDate,
-      }),
-    });
+    // Each receipt has its own ledger row, matched by its payment number.
+    for (const [referenceNo, creditAmount] of [
+      ['PAY-20261123-002', 3],
+      ['PAY-20261123-003', 2],
+    ]) {
+      expect(tx.customerLedger.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          entryType: 'PAYMENT',
+          referenceNo,
+          creditAmount,
+          entryDate: selectedDate,
+        }),
+      });
+    }
   });
 
-  it('posts cart discounts on the bill date so later outstanding balances stay correct', async () => {
+  it('takes the cart discount off the bill itself, on the bill date', async () => {
     const { cart, tx } = setup('customer-1', 2);
     const result = await cart.checkout(
       {
@@ -438,20 +456,20 @@ describe('Missed bill creation', () => {
       paidAmount: 8,
       balanceDue: 0,
     });
-    expect(tx.customerLedger.create).toHaveBeenNthCalledWith(2, {
+    expect(tx.customerLedger.create).toHaveBeenNthCalledWith(1, {
       data: expect.objectContaining({
-        entryType: 'CREDIT_NOTE',
-        creditAmount: 2,
+        entryType: 'INVOICE',
+        debitAmount: 8,
         entryDate: selectedDate,
       }),
     });
-    expect(tx.customerLedger.updateMany).toHaveBeenNthCalledWith(2, {
+    expect(tx.customerLedger.updateMany).toHaveBeenNthCalledWith(1, {
       where: {
         companyId: 'company-1',
         customerId: 'customer-1',
         entryDate: { gt: selectedDate },
       },
-      data: { balance: { increment: -2 } },
+      data: { balance: { increment: 8 } },
     });
     expect(tx.payment.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ amount: 8, paymentDate: selectedDate }),

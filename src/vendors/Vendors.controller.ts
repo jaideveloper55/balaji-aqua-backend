@@ -35,7 +35,7 @@ export class VendorsController {
   constructor(private readonly vendorsService: VendorsService) {}
 
   @Post()
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Create a vendor' })
   @ApiResponse({ status: 201, description: 'Vendor created' })
   create(@CurrentCompany() companyId: string, @Body() dto: CreateVendorDto) {
@@ -71,7 +71,7 @@ export class VendorsController {
   }
 
   @Patch(':id')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Update a vendor' })
   update(
     @CurrentCompany() companyId: string,

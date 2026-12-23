@@ -4,7 +4,6 @@ import {
   ExpenseStatus,
   PaymentMode,
   Prisma,
-  RecurringFrequency,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
@@ -50,14 +49,7 @@ describe('Expense updates', () => {
             Promise.resolve({ ...existing, ...data }),
         ),
       },
-      recurringExpense: {
-        findUnique: jest.fn().mockResolvedValue({
-          id: 'schedule-1',
-          nextDue: new Date('2026-10-04T00:00:00.000Z'),
-          frequency: RecurringFrequency.MONTHLY,
-        }),
-        update: jest.fn().mockResolvedValue({ id: 'schedule-1' }),
-      },
+      recurringExpense: { updateMany: jest.fn() },
     };
     const service = new ExpensesService(prisma as unknown as PrismaService);
     return { service, prisma };
@@ -99,7 +91,7 @@ describe('Expense updates', () => {
       paymentMode: PaymentMode.CASH,
       date: new Date('2026-10-04T00:00:00.000Z'),
     });
-    expect(prisma.recurringExpense.update).not.toHaveBeenCalled();
+    expect(prisma.recurringExpense.updateMany).not.toHaveBeenCalled();
   });
 
   it('converts an ISO datetime without changing its instant', async () => {
@@ -134,7 +126,7 @@ describe('Expense updates', () => {
       where: { id, companyId },
     });
     expect(prisma.expense.update).not.toHaveBeenCalled();
-    expect(prisma.recurringExpense.update).not.toHaveBeenCalled();
+    expect(prisma.recurringExpense.updateMany).not.toHaveBeenCalled();
   });
 
   it('records the edited amount when a recurring expense is paid', async () => {
@@ -147,10 +139,10 @@ describe('Expense updates', () => {
       status: ExpenseStatus.PAID,
       date: '2026-10-04',
     });
-    expect(prisma.recurringExpense.update).toHaveBeenCalledWith({
-      where: { id: 'schedule-1' },
+    // The daily job already moved nextDue when it generated this expense.
+    expect(prisma.recurringExpense.updateMany).toHaveBeenCalledWith({
+      where: { id: 'schedule-1', companyId },
       data: {
-        nextDue: new Date('2026-11-04T00:00:00.000Z'),
         lastPaidAt: expect.any(Date),
         lastPaidAmount: 1800,
       },
@@ -167,7 +159,6 @@ describe('Expense updates', () => {
       status: ExpenseStatus.PAID,
       notes: 'Receipt attached',
     });
-    expect(prisma.recurringExpense.findUnique).not.toHaveBeenCalled();
-    expect(prisma.recurringExpense.update).not.toHaveBeenCalled();
+    expect(prisma.recurringExpense.updateMany).not.toHaveBeenCalled();
   });
 });

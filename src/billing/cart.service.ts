@@ -29,6 +29,7 @@ import {
 } from './billing-date-range';
 import {
   createDatedLedgerEntry,
+  extraPaymentDescription,
   getCustomerBalanceAt,
 } from './customer-ledger';
 
@@ -57,7 +58,8 @@ export class CartService {
       0,
     );
 
-    const afterDiscount = Math.max(0, subtotal - discount);
+    // Drop floating-point noise so the bill rounds the same way as the cart.
+    const afterDiscount = Number(Math.max(0, subtotal - discount).toFixed(6));
 
     const totalTax = gstEnabled ? (afterDiscount * gstRate) / 100 : 0;
 
@@ -76,6 +78,28 @@ export class CartService {
 
       totalAmount: parseFloat(totalAmount.toFixed(2)),
     };
+  }
+
+  // Share the cart discount over the lines by value, exact to the paisa. GST is
+  // then charged on the discounted amount, so the bill equals the cart total.
+  private shareDiscount(
+    items: Array<{ quantity: number; unitPrice: number }>,
+    discount: number,
+  ): number[] {
+    const values = items.map((item) => item.quantity * item.unitPrice);
+    const subtotal = values.reduce((sum, value) => sum + value, 0);
+    if (discount <= 0 || subtotal <= 0) return values.map(() => 0);
+
+    const discountCents = Math.round(Math.min(discount, subtotal) * 100);
+    let running = 0;
+    let shared = 0;
+    return values.map((value) => {
+      running += value;
+      const upToHere = Math.round((discountCents * running) / subtotal);
+      const share = (upToHere - shared) / 100;
+      shared = upToHere;
+      return share;
+    });
   }
 
   // HELPER: Generate Payment Number
@@ -656,7 +680,19 @@ export class CartService {
     // Keep the invoice, collections, ledger changes and cart clear atomic.
     const result = await this.prisma.$transaction(
       async (tx) => {
+        // Old bills are locked before createInvoice locks the customer, in the
+        // same order as payments, so the two never block each other.
+        if (dto.extraPayment && dto.extraPayment > 0 && cart.customerId) {
+          await this.billingService.lockOpenInvoices(
+            tx,
+            companyId,
+            cart.customerId,
+          );
+        }
+
         // Build invoice DTO
+
+        const discounts = this.shareDiscount(cart.items, cart.discount);
 
         const createInvoiceDto = {
           invoiceDate: dto.invoiceDate,
@@ -677,14 +713,14 @@ export class CartService {
 
           dueDate: dto.dueDate,
 
-          items: cart.items.map((item) => ({
+          items: cart.items.map((item, index) => ({
             productId: item.productId,
 
             quantity: item.quantity,
 
             unitPrice: item.unitPrice,
 
-            discount: 0,
+            discount: discounts[index],
           })),
         };
 
@@ -725,54 +761,9 @@ export class CartService {
           );
         }
 
-        // Apply cart-level discount
+        // The invoice already includes the cart discount, taken off before GST
 
-        if (cart.discount > 0) {
-          await tx.invoice.update({
-            where: { id: invoice.id },
-
-            data: {
-              totalAmount: { decrement: cart.discount },
-
-              balanceDue: { decrement: cart.discount },
-
-              subtotal: { decrement: cart.discount },
-
-              notes: cart.notes ?? undefined,
-            },
-          });
-
-          if (cart.customerId) {
-            const customer = await tx.customer.update({
-              where: { id: cart.customerId },
-
-              data: { outstandingBalance: { decrement: cart.discount } },
-
-              select: { outstandingBalance: true },
-            });
-
-            await createDatedLedgerEntry(
-              tx,
-              {
-                companyId,
-                customerId: cart.customerId,
-                entryType: 'CREDIT_NOTE',
-                referenceNo: invoice.invoiceNumber,
-                description: `Cart discount against ${invoice.invoiceNumber}`,
-                debitAmount: 0,
-                creditAmount: cart.discount,
-                entryDate: paymentDate,
-              },
-              customer.outstandingBalance,
-            );
-          }
-        }
-
-        // Final amount after discount
-
-        const finalAmount = parseFloat(
-          (invoice.totalAmount - (cart.discount || 0)).toFixed(2),
-        );
+        const finalAmount = invoice.totalAmount;
 
         // Build the list of real-money splits to record
 
@@ -1035,6 +1026,13 @@ export class CartService {
           let nextSerial =
             Number.parseInt(firstPaymentNumber.slice(lastDash + 1), 10) || 1;
           let remaining = extraAmount;
+          // One ledger row per receipt, so deleting or editing one bill later
+          // moves only that bill's share.
+          const receipts: Array<{
+            paymentNumber: string;
+            amount: number;
+            description: string;
+          }> = [];
 
           // Step 1: old invoices, oldest first
           for (const oldInvoice of unpaidInvoices) {
@@ -1053,10 +1051,11 @@ export class CartService {
               Math.max(0, oldBalance - allocatedAmount).toFixed(2),
             );
 
-            await tx.payment.create({
+            const paymentNumber =
+              paymentPrefix + String(nextSerial++).padStart(3, '0');
+            const payment = await tx.payment.create({
               data: {
-                paymentNumber:
-                  paymentPrefix + String(nextSerial++).padStart(3, '0'),
+                paymentNumber,
                 customerId: cart.customerId!,
                 invoiceId: oldInvoice.id,
                 companyId,
@@ -1081,15 +1080,35 @@ export class CartService {
               },
             });
 
+            if (oldInvoice.eventOrderId) {
+              await this.billingService.recordEventReceipt(
+                tx,
+                oldInvoice.eventOrderId,
+                payment,
+                newPaidAmount,
+              );
+            }
+
+            receipts.push({
+              paymentNumber,
+              amount: allocatedAmount,
+              description: extraPaymentDescription(oldInvoice.invoiceNumber),
+            });
             remaining = Number((remaining - allocatedAmount).toFixed(2));
           }
 
           // Step 2: leftover goes against the opening balance (no invoice)
-          if (remaining > 0.01) {
+          if (remaining > 0.001) {
+            const paymentNumber =
+              paymentPrefix + String(nextSerial++).padStart(3, '0');
+            receipts.push({
+              paymentNumber,
+              amount: remaining,
+              description: extraPaymentDescription(),
+            });
             await tx.payment.create({
               data: {
-                paymentNumber:
-                  paymentPrefix + String(nextSerial++).padStart(3, '0'),
+                paymentNumber,
                 customerId: cart.customerId!,
                 invoiceId: null,
                 companyId,
@@ -1113,21 +1132,25 @@ export class CartService {
             select: { outstandingBalance: true },
           });
 
-          await createDatedLedgerEntry(
-            tx,
-            {
-              customerId: cart.customerId!,
-              companyId,
-              entryType: 'PAYMENT',
-              paymentMode: extraMode,
-              referenceNo: firstPaymentNumber,
-              description: `Extra payment of ₹${extraAmount} against previous outstanding`,
-              debitAmount: 0,
-              creditAmount: extraAmount,
-              entryDate: paymentDate,
-            },
-            updatedCustomer.outstandingBalance,
-          );
+          let balance = updatedCustomer.outstandingBalance + extraAmount;
+          for (const receipt of receipts) {
+            balance = Number((balance - receipt.amount).toFixed(2));
+            await createDatedLedgerEntry(
+              tx,
+              {
+                customerId: cart.customerId!,
+                companyId,
+                entryType: 'PAYMENT',
+                paymentMode: extraMode,
+                referenceNo: receipt.paymentNumber,
+                description: receipt.description,
+                debitAmount: 0,
+                creditAmount: receipt.amount,
+                entryDate: paymentDate,
+              },
+              balance,
+            );
+          }
         }
 
         // Clear the cart only after extra-payment processing succeeds.

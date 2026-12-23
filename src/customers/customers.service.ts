@@ -241,10 +241,53 @@ export class CustomersService {
         );
       }
     }
-    return this.prisma.customer.update({
-      where: { id },
-      data: updateCustomerDto,
+
+    const { outstandingBalance, ...data } = updateCustomerDto;
+    return this.prisma.$transaction(async (tx) => {
+      if (outstandingBalance !== undefined) {
+        // Lock the row so a bill or payment saved meanwhile is not overwritten.
+        await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+        const current = await tx.customer.findUniqueOrThrow({
+          where: { id },
+          select: { outstandingBalance: true },
+        });
+        if (Math.abs(outstandingBalance - current.outstandingBalance) > 0.001) {
+          await this.assertNoTransactions(
+            tx,
+            id,
+            companyId,
+            current.outstandingBalance,
+          );
+          return tx.customer.update({
+            where: { id },
+            data: { ...data, outstandingBalance },
+          });
+        }
+      }
+      return tx.customer.update({ where: { id }, data });
     });
+  }
+
+  // Bills and payments own the balance once they exist. The opening balance can
+  // only be typed in while the customer has none.
+  private async assertNoTransactions(
+    tx: Prisma.TransactionClient,
+    customerId: string,
+    companyId: string,
+    currentDue: number,
+  ) {
+    const where = { customerId, companyId };
+    const [ledger, invoices, payments] = await Promise.all([
+      tx.customerLedger.count({ where }),
+      tx.invoice.count({ where }),
+      tx.payment.count({ where }),
+    ]);
+    if (ledger + invoices + payments > 0) {
+      throw new BadRequestException(
+        `Opening balance cannot be changed after bills or payments exist. ` +
+          `The current due is ₹${currentDue}. Refresh the page and try again.`,
+      );
+    }
   }
 
   // DELETE — DELETE /customers/:id
@@ -466,7 +509,7 @@ export class CustomersService {
     companyId: string,
     query: QueryLedgerDto,
   ) {
-    await this.findOne(customerId, companyId);
+    const customer = await this.findOne(customerId, companyId);
 
     const { entryType, search, page = 1, limit = 50 } = query;
 
@@ -519,7 +562,11 @@ export class CustomersService {
       summary: {
         totalDebit,
         totalCredit,
-        outstanding: totalDebit - totalCredit,
+        // Dues brought in when the customer was added have no ledger row.
+        openingBalance: Number(
+          (customer.outstandingBalance - totalDebit + totalCredit).toFixed(2),
+        ),
+        outstanding: customer.outstandingBalance,
         totalEntries: totals._count,
         totalCgst: totals._sum.cgst ?? 0,
         totalSgst: totals._sum.sgst ?? 0,

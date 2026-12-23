@@ -124,6 +124,7 @@ model Company {
 
   @@map("companies")
   EventOrder EventOrder[]
+  deliveryOrders DeliveryOrder[]
 }
 
 //  USER 
@@ -158,6 +159,8 @@ model User {
   @@map("users")
   EventOrder EventOrder[] @relation("EventOrderCreatedBy")
   EventOrderPayment EventOrderPayment[] @relation("EventPaymentCreatedBy")
+  deliveryOrdersCreated  DeliveryOrder[] @relation("DeliveryOrderCreatedBy")
+  deliveryOrdersAssigned DeliveryOrder[] @relation("DeliveryOrderAssignee")
 }
 
 // USER COMPANY JOIN TABLE 
@@ -218,6 +221,7 @@ model Customer {
   @@index([companyId, status])
   @@map("customers")
   EventOrder EventOrder[]
+  deliveryOrders DeliveryOrder[]
 }
 
 //  CUSTOMER PRICING 
@@ -346,6 +350,7 @@ model Product {
   usedInBoms ProductBom[] @relation("BomComponent")
 
   eventOrderItems EventOrderItem[] @relation("EventOrderItemProduct")
+  deliveryOrderItems DeliveryOrderItem[]
 
   bom        BomItem[] @relation("ProductBom")
 
@@ -417,6 +422,9 @@ model Invoice {
 
   eventOrderId String?     @unique
   eventOrder   EventOrder? @relation(fields: [eventOrderId], references: [id])
+
+  // Set when this bill was made by completing a delivery order
+  deliveryOrder DeliveryOrder?
 
   items    InvoiceItem[]
   payments Payment[]
@@ -1077,4 +1085,93 @@ enum MenuKey {
   INVENTORY
   EXPENSES
   DELIVERY  
+}
+
+
+// ─── DELIVERY ORDERS ────────────────────────────────────────────────────────
+// Day-to-day doorstep orders (cans, bottle boxes). Booked by the office,
+// assigned to a delivery boy, and billed when delivered.
+// Stock and customer balance change only on DELIVER (via a normal invoice).
+
+enum DeliveryOrderStatus {
+  PENDING
+  DELIVERED
+  CANCELLED
+}
+
+model DeliveryOrder {
+  id      String @id @default(cuid())
+  seq     Int // per-company running number, source of orderNo
+  orderNo String // "ORD-0012"
+
+  status DeliveryOrderStatus @default(PENDING)
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  assignedToId String?
+  assignedTo   User?   @relation("DeliveryOrderAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  deliveryDate DateTime @db.Date // India calendar day
+  slotFrom     String? // "09:00" (null = any time)
+  slotTo       String? // "11:00"
+  note         String?
+
+  deliveredAt   DateTime?
+  deliveredById String?
+
+  cancelReason  String?
+  cancelledAt   DateTime?
+  cancelledById String?
+
+  // True while this pending order holds its items in Product.reserved (booking takes the units
+  // out of "available"; delivery or cancel gives them back). Orders booked before reservations
+  // existed stay false, so they never release stock they didn't hold.
+  stockReserved Boolean @default(false)
+
+  // The bill made on delivery. SetNull keeps the order if the bill is deleted.
+  invoiceId String?  @unique
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  items DeliveryOrderItem[]
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdById String
+  createdBy   User   @relation("DeliveryOrderCreatedBy", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, seq])
+  @@unique([companyId, orderNo])
+  @@index([companyId, deliveryDate])
+  @@index([companyId, status, deliveryDate])
+  @@index([assignedToId, deliveryDate])
+  @@index([customerId])
+  @@map("delivery_orders")
+}
+
+model DeliveryOrderItem {
+  id      String        @id @default(cuid())
+  orderId String
+  order   DeliveryOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  // Snapshots, so old orders still read right after a product is renamed
+  productName String
+  sku         String
+  unit        String
+
+  quantity  Int
+  unitPrice Float // this customer's rate when the order was booked; the bill uses it
+
+  companyId String
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("delivery_order_items")
 }

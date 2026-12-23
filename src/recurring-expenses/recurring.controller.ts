@@ -35,7 +35,7 @@ export class RecurringController {
   constructor(private readonly recurringService: RecurringService) {}
 
   @Post()
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Create a recurring schedule' })
   @ApiResponse({ status: 201, description: 'Schedule created' })
   create(@CurrentCompany() companyId: string, @Body() dto: CreateRecurringDto) {
@@ -83,7 +83,7 @@ export class RecurringController {
   }
 
   @Patch(':id')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Update a schedule' })
   update(
     @CurrentCompany() companyId: string,
@@ -94,7 +94,7 @@ export class RecurringController {
   }
 
   @Patch(':id/toggle-pause')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Pause / resume a schedule' })
   togglePause(@CurrentCompany() companyId: string, @Param('id') id: string) {
     return this.recurringService.togglePause(companyId, id);

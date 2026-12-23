@@ -35,7 +35,7 @@ export class CategoriesController {
   constructor(private readonly categoriesService: CategoriesService) {}
 
   @Post()
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Create an expense category (with budget)' })
   @ApiResponse({ status: 201, description: 'Category created' })
   create(@CurrentCompany() companyId: string, @Body() dto: CreateCategoryDto) {
@@ -74,7 +74,7 @@ export class CategoriesController {
   }
 
   @Patch(':id')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.STAFF)
   @ApiOperation({ summary: 'Update category / budget' })
   update(
     @CurrentCompany() companyId: string,

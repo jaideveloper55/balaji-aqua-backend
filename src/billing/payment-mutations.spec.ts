@@ -45,6 +45,7 @@ describe('Super Admin payment corrections', () => {
       { id: 'later-invoice', debitAmount: 50, creditAmount: 0, balance: 250 },
     ];
     const tx = {
+      $queryRaw: jest.fn(),
       payment: {
         findFirst: jest.fn().mockResolvedValue(payment),
         update: jest
@@ -357,6 +358,10 @@ describe('Super Admin payment corrections', () => {
     const { service, tx, invoice } = setup();
     invoice.eventOrderId = 'event';
     await service.updatePayment('payment', { amount: 150 }, 'company');
+    expect(tx.$queryRaw).toHaveBeenCalled();
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      tx.invoice.update.mock.invocationCallOrder[0],
+    );
     expect(tx.eventOrderPayment.update).toHaveBeenCalledWith({
       where: { id: 'event-payment' },
       data: expect.objectContaining({ amount: 150 }),

@@ -6,5 +6,7 @@ export class UpdateEventOrderDto extends PartialType(
     'items',
     'advancePaid',
     'advancePaymentMode',
+    // Only used when the advance is first recorded; not an EventOrder column.
+    'advanceReferenceId',
   ] as const),
 ) {}

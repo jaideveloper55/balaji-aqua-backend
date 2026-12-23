@@ -21,6 +21,7 @@ import {
   InvoiceType,
   MovementSource,
   MovementType,
+  Payment,
   PaymentMode,
   Prisma,
   ProductStatus,
@@ -34,12 +35,14 @@ import { resolveInvoiceDate } from './invoice-date';
 import {
   createDatedLedgerEntry,
   rebuildCustomerLedger,
+  splitCombinedExtraPayments,
 } from './customer-ledger';
 import {
   formatBillingDate,
   resolveBillingDateRange,
 } from './billing-date-range';
 import { getDayClosingCustomers } from './day-closing';
+import { generateEventPaymentNumber } from '../event-orders/helpers/event-number.helper';
 
 const invoiceCustomerSelect = {
   id: true,
@@ -204,6 +207,8 @@ export class BillingService {
       };
     });
 
+    // Drop floating-point noise so the bill rounds the same way as the cart.
+    subtotal = Number(subtotal.toFixed(6));
     const totalTax = gstEnabled ? (subtotal * gstRate) / 100 : 0;
     const cgst = gstEnabled ? totalTax / 2 : 0;
     const sgst = gstEnabled ? totalTax / 2 : 0;
@@ -650,26 +655,23 @@ export class BillingService {
   // 4. CANCEL INVOICE
 
   async cancelInvoice(id: string, companyId: string, userId: string) {
-    const invoice: Invoice | null = await this.prisma.invoice.findFirst({
-      where: { id, companyId },
-    });
+    const invoiceNumber = await this.prisma.$transaction(async (tx) => {
+      // Lock first, then check: a second cancel waits here and sees CANCELLED,
+      // so stock and dues are never restored twice.
+      const invoice = await this.lockInvoice(tx, id, companyId);
 
-    if (!invoice) throw new NotFoundException('Invoice not found');
+      if (invoice.eventOrderId) {
+        throw new BadRequestException(
+          'This invoice belongs to an event order. Cancel it from Event Orders.',
+        );
+      }
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        throw new BadRequestException('Invoice already cancelled');
+      }
+      if (invoice.status === InvoiceStatus.PAID) {
+        throw new BadRequestException('Cannot cancel a paid invoice');
+      }
 
-    if (invoice.eventOrderId) {
-      throw new BadRequestException(
-        'This invoice belongs to an event order. Cancel it from Event Orders.',
-      );
-    }
-
-    if (invoice.status === InvoiceStatus.CANCELLED) {
-      throw new BadRequestException('Invoice already cancelled');
-    }
-    if (invoice.status === InvoiceStatus.PAID) {
-      throw new BadRequestException('Cannot cancel a paid invoice');
-    }
-
-    await this.prisma.$transaction(async (tx) => {
       await tx.invoice.update({
         where: { id },
         data: { status: InvoiceStatus.CANCELLED, balanceDue: 0 },
@@ -725,12 +727,42 @@ export class BillingService {
                   : ProductStatus.ACTIVE,
           },
         });
+
+        await tx.stockMovement.create({
+          data: {
+            companyId,
+            productId: item.productId,
+            productName: item.productName,
+            sku: item.sku,
+            unit: item.unit,
+            type: MovementType.STOCK_IN,
+            source: MovementSource.CUSTOMER_RETURN,
+            quantity: item.quantity,
+            balanceAfter: restored,
+            referenceId: invoice.invoiceNumber,
+            remarks: `Stock restored from cancelled invoice ${invoice.invoiceNumber}`,
+            createdById: userId,
+          },
+        });
       }
+      return invoice.invoiceNumber;
     });
 
     return {
-      message: `Invoice ${invoice.invoiceNumber} cancelled successfully`,
+      message: `Invoice ${invoiceNumber} cancelled successfully`,
     };
+  }
+
+  /** Lock an invoice row, then read it, so the values cannot be stale. */
+  private async lockInvoice(
+    tx: Prisma.TransactionClient,
+    id: string,
+    companyId: string,
+  ): Promise<Invoice> {
+    await tx.$queryRaw`SELECT id FROM invoices WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+    const invoice = await tx.invoice.findFirst({ where: { id, companyId } });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    return invoice;
   }
 
   // RECORD PAYMENT
@@ -750,78 +782,46 @@ export class BillingService {
       throw new BadRequestException('Payment amount must be greater than zero');
     }
 
-    const customer = dto.customerId
-      ? await this.prisma.customer.findFirst({
-          where: { id: dto.customerId, companyId },
-        })
-      : null;
-
-    if (dto.customerId && !customer) {
-      throw new NotFoundException('Customer not found');
-    }
-
-    let invoice: Invoice | null = null;
-
-    if (dto.invoiceId) {
-      invoice = await this.prisma.invoice.findFirst({
-        where: { id: dto.invoiceId, companyId },
-      });
-
-      if (!invoice) {
-        throw new NotFoundException('Invoice not found');
-      }
-
-      if (
-        dto.customerId &&
-        invoice.customerId &&
-        invoice.customerId !== dto.customerId
-      ) {
-        throw new BadRequestException(
-          'Invoice does not belong to the selected customer',
-        );
-      }
-
-      if (invoice.status === InvoiceStatus.PAID) {
-        throw new BadRequestException('Invoice is already fully paid');
-      }
-
-      if (invoice.status === InvoiceStatus.CANCELLED) {
-        throw new BadRequestException('Cannot pay a cancelled invoice');
-      }
-
-      if (dto.amount > invoice.balanceDue + 0.01) {
-        throw new BadRequestException(
-          `Payment amount (₹${dto.amount}) exceeds balance due (₹${invoice.balanceDue})`,
-        );
-      }
-    } else {
-      if (!customer) {
-        throw new BadRequestException(
-          'A registered customer is required for payments without an invoice',
-        );
-      }
-
-      if (dto.amount > customer.outstandingBalance + 0.01) {
-        throw new BadRequestException(
-          `Payment (₹${dto.amount}) exceeds customer outstanding (₹${customer.outstandingBalance})`,
-        );
+    // Two receipts saved together can pick the same number; the unique index
+    // rejects the second, so take the next number and try again.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.savePayment(dto, companyId, userId);
+      } catch (error) {
+        const numberTaken =
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002';
+        if (!numberTaken || attempt >= 3) throw error;
       }
     }
+  }
 
-    let paymentNumber = '';
+  private async savePayment(
+    dto: CreatePaymentDto,
+    companyId: string,
+    userId: string,
+  ) {
     const paymentDate = dto.paymentDate
       ? new Date(dto.paymentDate)
       : new Date();
-    const customerId = dto.customerId ?? invoice?.customerId ?? null;
 
-    await this.prisma.$transaction(async (tx) => {
-      paymentNumber = await this.generatePaymentNumber(
+    const paymentNumber = await this.prisma.$transaction(async (tx) => {
+      // Every check below runs on locked rows, so a second payment sent at the
+      // same moment waits and then sees what the first one already paid.
+      const { invoice, customer } = await this.lockPaymentTarget(
+        tx,
+        dto,
+        companyId,
+      );
+      const customerId = dto.customerId ?? invoice?.customerId ?? null;
+
+      const paymentNumber = await this.generatePaymentNumber(
         tx,
         companyId,
         paymentDate,
       );
 
-      await tx.payment.create({
+      const payment = await tx.payment.create({
         data: {
           paymentNumber,
           customerId,
@@ -852,6 +852,15 @@ export class BillingService {
               newBalance <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
           },
         });
+
+        if (invoice.eventOrderId) {
+          await this.recordEventReceipt(
+            tx,
+            invoice.eventOrderId,
+            payment,
+            newPaid,
+          );
+        }
       } else if (customer) {
         // Apply an account payment to the customer's oldest outstanding invoices.
         let remaining = dto.amount;
@@ -887,6 +896,9 @@ export class BillingService {
                 newBalance <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
             },
           });
+          if (inv.eventOrderId) {
+            await this.syncEventPaid(tx, companyId, inv.eventOrderId, newPaid);
+          }
 
           remaining = Number((remaining - apply).toFixed(2));
         }
@@ -920,12 +932,138 @@ export class BillingService {
           updatedCustomer.outstandingBalance,
         );
       }
+
+      return paymentNumber;
     });
 
     return {
       message: 'Payment recorded successfully',
       paymentNumber,
     };
+  }
+
+  /** Lock and validate what a new payment pays: one invoice, or an account. */
+  private async lockPaymentTarget(
+    tx: Prisma.TransactionClient,
+    dto: CreatePaymentDto,
+    companyId: string,
+  ) {
+    // Same lock order as the event module: event, then invoice, then customer.
+    if (dto.invoiceId) {
+      await tx.$queryRaw`
+        SELECT e.id FROM event_orders e JOIN invoices i ON i."eventOrderId" = e.id
+        WHERE i.id = ${dto.invoiceId} AND i."companyId" = ${companyId}
+        FOR UPDATE OF e`;
+      const invoice = await this.lockInvoice(tx, dto.invoiceId, companyId);
+
+      if (dto.customerId) {
+        const customer = await tx.customer.findFirst({
+          where: { id: dto.customerId, companyId },
+          select: { id: true },
+        });
+        if (!customer) throw new NotFoundException('Customer not found');
+        if (invoice.customerId && invoice.customerId !== dto.customerId) {
+          throw new BadRequestException(
+            'Invoice does not belong to the selected customer',
+          );
+        }
+      }
+      if (invoice.status === InvoiceStatus.PAID) {
+        throw new BadRequestException('Invoice is already fully paid');
+      }
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        throw new BadRequestException('Cannot pay a cancelled invoice');
+      }
+      if (dto.amount > invoice.balanceDue + 0.01) {
+        throw new BadRequestException(
+          `Payment amount (₹${dto.amount}) exceeds balance due (₹${invoice.balanceDue})`,
+        );
+      }
+      return { invoice, customer: null };
+    }
+
+    await this.lockOpenInvoices(tx, companyId, dto.customerId!);
+    await tx.$queryRaw`SELECT id FROM customers WHERE id = ${dto.customerId} AND "companyId" = ${companyId} FOR UPDATE`;
+    const customer = await tx.customer.findFirst({
+      where: { id: dto.customerId, companyId },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+    if (dto.amount > customer.outstandingBalance + 0.01) {
+      throw new BadRequestException(
+        `Payment (₹${dto.amount}) exceeds customer outstanding (₹${customer.outstandingBalance})`,
+      );
+    }
+    return { invoice: null, customer };
+  }
+
+  /** Lock a customer's unpaid bills (and their events) before the customer. */
+  async lockOpenInvoices(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    customerId: string,
+  ) {
+    await tx.$queryRaw`
+      SELECT e.id FROM event_orders e JOIN invoices i ON i."eventOrderId" = e.id
+      WHERE i."customerId" = ${customerId} AND i."companyId" = ${companyId}
+        AND i."balanceDue" > 0
+      ORDER BY e.id FOR UPDATE OF e`;
+    await tx.$queryRaw`
+      SELECT id FROM invoices
+      WHERE "customerId" = ${customerId} AND "companyId" = ${companyId} AND "balanceDue" > 0
+      ORDER BY id FOR UPDATE`;
+  }
+
+  /** A receipt taken in Billing for an event's bill also shows in Events. */
+  async recordEventReceipt(
+    tx: Prisma.TransactionClient,
+    eventOrderId: string,
+    payment: Payment,
+    invoicePaidAmount: number,
+  ) {
+    await tx.eventOrderPayment.create({
+      data: {
+        paymentNumber: await generateEventPaymentNumber(tx, payment.companyId),
+        eventOrderId,
+        amount: payment.amount,
+        paymentMode: payment.paymentMode,
+        referenceId: payment.referenceId,
+        notes: payment.notes ?? `Received in Billing (${payment.paymentNumber})`,
+        paymentDate: payment.paymentDate,
+        companyId: payment.companyId,
+        createdById: payment.createdById,
+        // Payment edits find this row by its matching creation time.
+        createdAt: payment.createdAt,
+      },
+    });
+    await this.syncEventPaid(
+      tx,
+      payment.companyId,
+      eventOrderId,
+      invoicePaidAmount,
+    );
+  }
+
+  /** The event's paid amount always follows its invoice. */
+  private async syncEventPaid(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    eventOrderId: string,
+    paidAmount: number,
+  ) {
+    const event = await tx.eventOrder.findFirstOrThrow({
+      where: { id: eventOrderId, companyId },
+      select: { totalAmount: true },
+    });
+    const balanceDue = Number((event.totalAmount - paidAmount).toFixed(2));
+    await tx.eventOrder.update({
+      where: { id: eventOrderId },
+      data: {
+        advancePaid: paidAmount,
+        balanceDue,
+        paymentStatus:
+          balanceDue <= 0.01 ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID',
+      },
+    });
   }
 
   updatePayment(id: string, dto: UpdatePaymentDto, companyId: string) {
@@ -978,6 +1116,11 @@ export class BillingService {
                 'Cannot change payments on a cancelled invoice',
               );
             }
+            if (invoice?.eventOrderId) {
+              // Same lock order as event edits (event, then invoice) so the
+              // two paths cannot deadlock on each other's rows.
+              await tx.$queryRaw`SELECT id FROM event_orders WHERE id = ${invoice.eventOrderId} AND "companyId" = ${companyId} FOR UPDATE`;
+            }
 
             const amount = dto ? (dto.amount ?? payment.amount) : 0;
             const paymentMode = dto?.paymentMode ?? payment.paymentMode;
@@ -1010,6 +1153,9 @@ export class BillingService {
               notes: dto?.notes === undefined ? payment.notes : dto.notes,
             };
             const customerId = payment.customerId ?? invoice?.customerId;
+            if (customerId) {
+              await splitCombinedExtraPayments(tx, companyId, customerId);
+            }
             let invoiceDelta = 0;
             let correctedInvoice: Invoice | undefined;
 
@@ -1344,13 +1490,18 @@ export class BillingService {
       }
       const applied = Math.min(remaining, available);
       if (applied <= 0) continue;
-      await this.setInvoicePaidAmount(
-        tx,
-        invoice,
-        Number(
-          (invoice.paidAmount + (delta > 0 ? applied : -applied)).toFixed(2),
-        ),
+      const paidAmount = Number(
+        (invoice.paidAmount + (delta > 0 ? applied : -applied)).toFixed(2),
       );
+      await this.setInvoicePaidAmount(tx, invoice, paidAmount);
+      if (invoice.eventOrderId) {
+        await this.syncEventPaid(
+          tx,
+          companyId,
+          invoice.eventOrderId,
+          paidAmount,
+        );
+      }
       remaining = Number((remaining - applied).toFixed(2));
     }
     // Any remainder belongs to opening dues, which have no invoice record.
@@ -1897,6 +2048,7 @@ export class BillingService {
         }
 
         if (invoice.customerId) {
+          await splitCombinedExtraPayments(tx, companyId, invoice.customerId);
           const ledgerWhere: Prisma.CustomerLedgerWhereInput = {
             companyId,
             customerId: invoice.customerId,
@@ -1960,6 +2112,23 @@ export class BillingService {
         await tx.invoice.delete({
           where: { id: invoice.id },
         });
+
+        // On-account money that had paid this bill is still the customer's.
+        // Move it to their oldest open bills so those match the due again.
+        const freed = Number(
+          (
+            invoice.paidAmount -
+            invoice.payments.reduce((sum, payment) => sum + payment.amount, 0)
+          ).toFixed(2),
+        );
+        if (invoice.customerId && freed > 0) {
+          await this.adjustAccountPayment(
+            tx,
+            companyId,
+            invoice.customerId,
+            freed,
+          );
+        }
 
         return {
           success: true,
@@ -2091,6 +2260,12 @@ export class BillingService {
       where: { eventOrderId: p.eventOrderId },
     });
     if (!invoice || invoice.status === InvoiceStatus.CANCELLED) return;
+    if (p.amount > invoice.balanceDue + 0.01) {
+      throw new BadRequestException(
+        `Only ₹${Math.max(0, invoice.balanceDue)} is still due on ${invoice.invoiceNumber}. ` +
+          `Check Billing → Payments: this event may already be paid there.`,
+      );
+    }
 
     const paymentNumber = await this.generatePaymentNumber(tx, p.companyId);
 
