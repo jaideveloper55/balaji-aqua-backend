@@ -74,6 +74,31 @@ and announce selection/error changes to screen readers. Do not compute the
 input value with `toISOString()` on local midnight, which can change the date
 in India. This backend repository does not contain the Billing & POS UI.
 
+## Production batches and quality checks
+
+Used by both companies, each with its own batches and numbers. All routes are
+under `/api/v1/production` and need the `X-Company-Id` header; full request and
+response details are in `/api/docs`.
+
+| Route | Use |
+| --- | --- |
+| `GET /overview?days=7` | Stat cards, this month's cost split, daily trend |
+| `GET /batches` | List: `search`, `status`, `shift`, `quality`, dates, sorting, paging |
+| `GET /batches/next-number` | Suggested number for the New Batch form |
+| `GET /batches/export` | CSV of the filtered batches |
+| `POST /batches`, `PATCH /batches/:id`, `DELETE /batches/:id` | Start, edit, delete |
+| `POST /batches/:id/complete`, `/halt`, `/resume` | Change status |
+| `GET`, `POST /quality-checks`, `PATCH`, `DELETE /quality-checks/:id` | Water tests |
+
+- Send `costs` (`rawWater`, `electricity`, `labor`, ...) to fill the cost
+  breakdown. With only `totalCost`, the difference goes to `others`.
+- Do not send `result` with a quality check: pass or fail comes from the readings.
+- Send `remarks: ""` to clear a note. A field you leave out is not changed.
+- A batch's `quality` is the result of its latest check, by test date.
+- Completing a batch does not change product stock.
+- Products and safe ranges are in `src/production/production.constants.ts`. Keep
+  them in step with the frontend's `Production.constants.ts`.
+
 ## Customer dues in receipts and day closing
 
 `GET /api/v1/billing/day-closing?date=2026-11-24` returns the billing summary

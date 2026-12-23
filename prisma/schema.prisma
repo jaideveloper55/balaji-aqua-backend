@@ -125,6 +125,8 @@ model Company {
   @@map("companies")
   EventOrder EventOrder[]
   deliveryOrders DeliveryOrder[]
+  productionBatches ProductionBatch[]
+  qualityChecks     QualityCheck[]
 }
 
 //  USER 
@@ -161,6 +163,8 @@ model User {
   EventOrderPayment EventOrderPayment[] @relation("EventPaymentCreatedBy")
   deliveryOrdersCreated  DeliveryOrder[] @relation("DeliveryOrderCreatedBy")
   deliveryOrdersAssigned DeliveryOrder[] @relation("DeliveryOrderAssignee")
+  productionBatches ProductionBatch[]
+  qualityChecks     QualityCheck[]
 }
 
 // USER COMPANY JOIN TABLE 
@@ -1174,4 +1178,109 @@ model DeliveryOrderItem {
   @@index([orderId])
   @@index([productId])
   @@map("delivery_order_items")
+}
+
+
+// ─── PRODUCTION ─────────────────────────────────────────────────────────────
+// One row per run on the filling line, plus the water tests done on it. Records the run only: product stock is not changed here.
+
+enum ProductionShift {
+  MORNING
+  EVENING
+  NIGHT
+}
+
+enum ProductionStatus {
+  IN_PROGRESS
+  COMPLETED
+  HALTED
+}
+
+enum QualityResult {
+  PENDING
+  PASS
+  FAIL
+}
+
+model ProductionBatch {
+  id      String @id @default(cuid())
+  batchNo String // "BATCH-2026-0143", always stored upper-case
+
+  date     DateTime        @db.Date // India calendar day
+  shift    ProductionShift
+  product  String // one of PRODUCTS in production.constants.ts
+  operator String
+
+  targetUnits   Int
+  producedUnits Int     @default(0)
+  wastageUnits  Int     @default(0)
+  inputLitres   Decimal @db.Decimal(12, 2)
+  outputLitres  Decimal @default(0) @db.Decimal(12, 2)
+
+  // Cost split in ₹. The seven parts always add up to totalCost.
+  rawWaterCost    Decimal @default(0) @db.Decimal(12, 2)
+  electricityCost Decimal @default(0) @db.Decimal(12, 2)
+  laborCost       Decimal @default(0) @db.Decimal(12, 2)
+  packagingCost   Decimal @default(0) @db.Decimal(12, 2)
+  chemicalsCost   Decimal @default(0) @db.Decimal(12, 2)
+  maintenanceCost Decimal @default(0) @db.Decimal(12, 2)
+  othersCost      Decimal @default(0) @db.Decimal(12, 2)
+  totalCost       Decimal @default(0) @db.Decimal(12, 2)
+  costPerUnit     Decimal @default(0) @db.Decimal(12, 2) // stored so the list can sort by it
+
+  status  ProductionStatus @default(IN_PROGRESS)
+  quality QualityResult    @default(PENDING) // copy of the latest check's result
+
+  remarks    String?
+  haltReason String? // why it last stopped; kept after a resume
+
+  startedAt DateTime  @default(now())
+  endedAt   DateTime? // set on complete / halt
+
+  qualityChecks QualityCheck[]
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdById String?
+  createdBy   User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, batchNo])
+  @@index([companyId, date])
+  @@index([companyId, status, date])
+  @@map("production_batches")
+}
+
+model QualityCheck {
+  id      String          @id @default(cuid())
+  batchId String
+  batch   ProductionBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  date DateTime @db.Date // day the water was tested (India)
+
+  tds         Float // ppm
+  ph          Float
+  temperature Float // °C
+  hardness    Float // ppm
+  chlorine    Float // ppm
+
+  result    QualityResult // worked out from the readings, never sent by the client
+  inspector String
+  remarks   String?
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdById String?
+  createdBy   User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId, date])
+  @@index([batchId, date])
+  @@map("production_quality_checks")
 }

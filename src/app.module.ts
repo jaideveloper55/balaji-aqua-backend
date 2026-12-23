@@ -24,6 +24,7 @@ import { RecurringModule } from './recurring-expenses/Recurring.module';
 import { PettyCashModule } from './petty-cash/petty-cash.module';
 import { EventOrdersModule } from './event-orders/event-orders.module';
 import { DeliveryOrdersModule } from './delivery-orders/delivery-orders.module';
+import { ProductionModule } from './production/production.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { UamModule } from './uam/uam.module';
 
@@ -52,6 +53,7 @@ import { UamModule } from './uam/uam.module';
     BillingModule,
     EventOrdersModule,
     DeliveryOrdersModule,
+    ProductionModule,
     ExpensesModule,
     CategoriesModule,
     VendorsModule,
