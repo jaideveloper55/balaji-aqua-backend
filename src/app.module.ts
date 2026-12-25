@@ -26,6 +26,7 @@ import { EventOrdersModule } from './event-orders/event-orders.module';
 import { DeliveryOrdersModule } from './delivery-orders/delivery-orders.module';
 import { ProductionModule } from './production/production.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { MobileModule } from './mobile/mobile.module';
 import { UamModule } from './uam/uam.module';
 
 @Module({
@@ -62,6 +63,7 @@ import { UamModule } from './uam/uam.module';
     NotificationsModule,
     DashboardModule,
     UamModule,
+    MobileModule,
   ],
   controllers: [AppController],
   providers: [

@@ -206,6 +206,7 @@ model Customer {
   landmark     String?
 
   outstandingBalance Float @default(0)
+  jarsHeld           Int   @default(0) // returnable jars this customer has now
 
   companyId String
   company   Company @relation(fields: [companyId], references: [id])
@@ -322,6 +323,7 @@ model Product {
   status ProductStatus @default(ACTIVE)
 
   isSellable Boolean @default(true)
+  isJar      Boolean @default(false) // sold in a returnable jar
 
   consumesBom Boolean @default(false)
 
@@ -429,6 +431,8 @@ model Invoice {
 
   // Set when this bill was made by completing a delivery order
   deliveryOrder DeliveryOrder?
+  // Set when this bill was made in the mobile app
+  mobileBill    MobileBill?
 
   items    InvoiceItem[]
   payments Payment[]
@@ -1284,4 +1288,32 @@ model QualityCheck {
   @@index([companyId, date])
   @@index([batchId, date])
   @@map("production_quality_checks")
+}
+
+// ─── MOBILE BILLS ────────────────────────────────────────────────────────────
+// What the delivery app saved together with an invoice. The money columns are a snapshot
+// for the receipt: later payments or corrections in Billing don't change them.
+model MobileBill {
+  id              String @id @default(uuid())
+  companyId       String
+  createdById     String
+  clientRequestId String // made by the phone; the same id again returns the same bill
+
+  invoiceId String  @unique
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  method       PaymentMode
+  received     Float
+  previousDue  Float
+  balanceAfter Float
+
+  jarsGiven    Int @default(0)
+  jarsReturned Int @default(0)
+  jarsAfter    Int @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@unique([companyId, clientRequestId])
+  @@index([companyId, createdById, createdAt])
+  @@map("mobile_bills")
 }

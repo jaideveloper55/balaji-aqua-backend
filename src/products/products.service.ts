@@ -40,6 +40,7 @@ export class ProductsService {
           sku: dto.sku.trim().toUpperCase(),
           categoryId: dto.categoryId,
           unit: dto.unit ?? 'PCS',
+          isJar: dto.isJar ?? false,
           status,
           hsn: dto.hsn,
           description: dto.description,
