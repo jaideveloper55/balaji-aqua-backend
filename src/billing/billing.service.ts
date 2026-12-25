@@ -423,18 +423,26 @@ export class BillingService {
 
         const [updated] = await tx.product.updateManyAndReturn({
           where: {
-            id: item.productId, companyId, status: ProductStatus.ACTIVE,
-            stock: p.stock, reserved: p.reserved,
+            id: item.productId,
+            companyId,
+            status: ProductStatus.ACTIVE,
+            stock: p.stock,
+            reserved: p.reserved,
           },
           data: {
             stock: newStock,
 
-            status: newStock === 0 ? ProductStatus.OUT_OF_STOCK : ProductStatus.ACTIVE,
+            status:
+              newStock === 0
+                ? ProductStatus.OUT_OF_STOCK
+                : ProductStatus.ACTIVE,
           },
           select: { id: true, name: true, sku: true, unit: true, stock: true },
         });
         if (!updated) {
-          throw new BadRequestException(`Stock changed for "${p.name}". Refresh and retry.`);
+          throw new BadRequestException(
+            `Stock changed for "${p.name}". Refresh and retry.`,
+          );
         }
 
         await tx.stockMovement.create({
@@ -802,7 +810,7 @@ export class BillingService {
     companyId: string,
     userId: string,
   ) {
-    const paymentNumber = await this.prisma.$transaction((tx) =>
+    const { paymentNumber } = await this.prisma.$transaction((tx) =>
       this.recordPayment(tx, dto, companyId, userId),
     );
 
@@ -812,13 +820,13 @@ export class BillingService {
     };
   }
 
-  /** The payment itself, inside the caller's transaction. Returns its number. */
+  /** The payment itself, inside the caller's transaction. */
   async recordPayment(
     tx: Prisma.TransactionClient,
     dto: CreatePaymentDto,
     companyId: string,
     userId: string,
-  ): Promise<string> {
+  ): Promise<{ id: string; paymentNumber: string }> {
     const paymentDate = dto.paymentDate
       ? new Date(dto.paymentDate)
       : new Date();
@@ -950,7 +958,7 @@ export class BillingService {
       );
     }
 
-    return paymentNumber;
+    return { id: payment.id, paymentNumber };
   }
 
   /** Lock and validate what a new payment pays: one invoice, or an account. */
@@ -1015,6 +1023,7 @@ export class BillingService {
   ) {
     const bill = await tx.mobileBill.findUnique({ where: { invoiceId } });
     if (!bill || !customerId) return;
+    await tx.jarEntry.deleteMany({ where: { invoiceId } });
     const change = bill.jarsReturned - bill.jarsGiven;
     if (change === 0) return;
     await tx.$executeRaw`
@@ -1054,7 +1063,8 @@ export class BillingService {
         amount: payment.amount,
         paymentMode: payment.paymentMode,
         referenceId: payment.referenceId,
-        notes: payment.notes ?? `Received in Billing (${payment.paymentNumber})`,
+        notes:
+          payment.notes ?? `Received in Billing (${payment.paymentNumber})`,
         paymentDate: payment.paymentDate,
         companyId: payment.companyId,
         createdById: payment.createdById,

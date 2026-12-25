@@ -7,7 +7,9 @@ import {
 import {
   CompanyType,
   CustomerStatus,
+  InvoiceStatus,
   InvoiceType,
+  JarEntryType,
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -16,8 +18,17 @@ import {
   DeliveryOrdersService,
   type PricedLine,
 } from '../delivery-orders/delivery-orders.service';
+import { dayToDate, todayIST } from '../delivery-orders/delivery-time';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { CreateMobileBillDto } from './dto/create-mobile-bill.dto';
+import {
+  paymentParts,
+  round2,
+  saveOnce,
+  sinceMidnight,
+  totalOf,
+  visibleTo,
+} from './mobile-shared';
 
 const billInclude = {
   invoice: {
@@ -25,21 +36,20 @@ const billInclude = {
       items: true,
       customer: { select: { id: true, name: true, phone: true } },
       company: { select: { type: true } },
+      createdBy: { select: { firstName: true, lastName: true } },
     },
   },
 } satisfies Prisma.MobileBillInclude;
 
 type BillRow = Prisma.MobileBillGetPayload<{ include: typeof billInclude }>;
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const isUniqueViolation = (e: unknown) =>
-  e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
-
 /** The receipt the app shows and shares. */
 const toReceipt = (b: BillRow) => ({
   id: b.invoice.id,
   invoiceNo: b.invoice.invoiceNumber,
   createdAt: b.createdAt,
+  createdByName: `${b.invoice.createdBy.firstName} ${b.invoice.createdBy.lastName}`,
+  cancelled: b.invoice.status === InvoiceStatus.CANCELLED,
   customerId: b.invoice.customerId,
   customerName: b.invoice.customer?.name ?? '',
   customerPhone: b.invoice.customer?.phone ?? '',
@@ -52,9 +62,10 @@ const toReceipt = (b: BillRow) => ({
   })),
   subtotal: b.invoice.totalAmount,
   previousDue: b.previousDue,
-  method: b.method,
-  received: b.received,
-  balanceAfter: b.balanceAfter,
+  payments: paymentParts(b), // cash and/or UPI; none = credit
+  received: totalOf(paymentParts(b)),
+  // Not the saved balanceAfter: the office may have corrected the total since then
+  balanceAfter: round2(b.previousDue + b.invoice.totalAmount - b.cash - b.upi),
   jars:
     b.invoice.company.type === CompanyType.WATER_PLANT
       ? { given: b.jarsGiven, returned: b.jarsReturned, after: b.jarsAfter }
@@ -69,25 +80,34 @@ export class MobileBillsService {
     private readonly orders: DeliveryOrdersService,
   ) {}
 
-  /**
-   * One transaction for everything, so a failure leaves nothing half saved.
-   * The phone may send the same bill again after a lost reply: it gets the first one back.
-   */
-  async create(dto: CreateMobileBillDto, companyId: string, user: JwtPayload) {
-    const { method, amount } = dto.payment;
-    if (method === 'CREDIT' ? amount !== 0 : amount <= 0) {
-      throw new BadRequestException(
-        method === 'CREDIT'
-          ? 'A credit bill cannot have a received amount'
-          : 'Enter the amount received, or choose Credit',
-      );
-    }
+  /** Bills made today (India time), newest first. */
+  async findToday(companyId: string, user: JwtPayload) {
+    const bills = await this.prisma.mobileBill.findMany({
+      where: {
+        ...visibleTo(companyId, user),
+        createdAt: sinceMidnight(),
+      },
+      include: billInclude,
+      orderBy: { createdAt: 'desc' },
+    });
+    return bills.map(toReceipt);
+  }
 
-    const before = await this.findSaved(dto, companyId, user);
-    if (before) return before;
+  /** One bill, by its invoice id. */
+  async findOne(invoiceId: string, companyId: string, user: JwtPayload) {
+    const bill = await this.prisma.mobileBill.findFirst({
+      where: { ...visibleTo(companyId, user), invoiceId },
+      include: billInclude,
+    });
+    if (!bill) throw new NotFoundException('Bill not found');
+    return toReceipt(bill);
+  }
 
-    for (let attempt = 1; ; attempt++) {
-      try {
+  /** One transaction for everything, so a failure leaves nothing half saved. */
+  create(dto: CreateMobileBillDto, companyId: string, user: JwtPayload) {
+    return saveOnce(
+      () => this.findSaved(dto, companyId, user),
+      async () => {
         const bill = await this.prisma.$transaction(
           (tx) => this.save(tx, dto, companyId, user),
           { timeout: 15_000 },
@@ -98,15 +118,8 @@ export class MobileBillsService {
           companyId,
         );
         return toReceipt(bill);
-      } catch (e) {
-        // The same bill, sent twice at once: the other one may have won
-        const saved = await this.findSaved(dto, companyId, user);
-        if (saved) return saved;
-        // Two bills took the same invoice number: try the next one
-        if (isUniqueViolation(e) && attempt < 3) continue;
-        throw e;
-      }
-    }
+      },
+    );
   }
 
   private async findSaved(
@@ -171,7 +184,8 @@ export class MobileBillsService {
     }
 
     const previousDue = round2(customer.outstandingBalance);
-    const received = dto.payment.amount;
+    const parts = paymentParts(dto.payment);
+    const received = totalOf(parts);
     const payable = Math.max(0, round2(previousDue + total));
     if (received > payable) {
       throw new BadRequestException(
@@ -209,35 +223,44 @@ export class MobileBillsService {
     );
 
     // This bill first; anything more pays the oldest dues
-    const forThisBill = Math.min(received, invoice.totalAmount);
-    const forOldDues = round2(received - forThisBill);
-    const paymentMode = dto.payment.method;
-    if (forThisBill > 0) {
-      await this.billing.recordPayment(
-        tx,
-        {
-          customerId: dto.customerId,
-          invoiceId: invoice.id,
-          amount: forThisBill,
-          paymentMode,
-        },
-        companyId,
-        user.sub,
-      );
-    }
-    if (forOldDues > 0) {
-      await this.billing.recordPayment(
-        tx,
-        { customerId: dto.customerId, amount: forOldDues, paymentMode },
-        companyId,
-        user.sub,
-      );
+    let billDue = invoice.totalAmount;
+    for (const { method: paymentMode, amount } of parts) {
+      const forThisBill = Math.min(amount, billDue);
+      const forOldDues = round2(amount - forThisBill);
+      billDue = round2(billDue - forThisBill);
+      const pay = (to: { invoiceId?: string; amount: number }) =>
+        this.billing.recordPayment(
+          tx,
+          { customerId: dto.customerId, paymentMode, ...to },
+          companyId,
+          user.sub,
+        );
+      if (forThisBill > 0) {
+        await pay({ invoiceId: invoice.id, amount: forThisBill });
+      }
+      if (forOldDues > 0) await pay({ amount: forOldDues });
     }
 
     if (jarsAfter !== customer.jarsHeld) {
       await tx.customer.update({
         where: { id: dto.customerId },
         data: { jarsHeld: jarsAfter },
+      });
+    }
+    if (jarsGiven + jarsReturned > 0) {
+      // Shows the visit in Jar Tracking
+      await tx.jarEntry.create({
+        data: {
+          type: JarEntryType.VISIT,
+          date: dayToDate(todayIST()),
+          given: jarsGiven,
+          collected: jarsReturned,
+          customerId: dto.customerId,
+          driverId: user.sub,
+          invoiceId: invoice.id,
+          companyId,
+          createdById: user.sub,
+        },
       });
     }
     if (order) {
@@ -250,8 +273,8 @@ export class MobileBillsService {
         createdById: user.sub,
         clientRequestId: dto.clientRequestId,
         invoiceId: invoice.id,
-        method: paymentMode,
-        received,
+        cash: dto.payment.cash,
+        upi: dto.payment.upi,
         previousDue,
         balanceAfter: round2(previousDue + total - received),
         jarsGiven,

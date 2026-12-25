@@ -13,6 +13,7 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
+import { Trim } from '../../production/dto/transforms';
 
 export class DeliveredLineDto {
   @ApiProperty()
@@ -53,5 +54,14 @@ export class CancelDeliveryOrderDto {
   @IsString()
   @MinLength(3)
   @MaxLength(200)
+  reason!: string;
+}
+
+export class FailedDeliveryDto {
+  @ApiProperty({ example: 'Shop closed' })
+  @Trim()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(100)
   reason!: string;
 }

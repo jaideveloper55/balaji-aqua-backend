@@ -5,7 +5,6 @@ import {
   ArrayMinSize,
   ArrayUnique,
   IsArray,
-  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -15,8 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-
-export const MOBILE_METHODS = ['CASH', 'UPI', 'CREDIT'] as const;
+import { MobilePaymentDto } from './mobile-payment.dto';
 
 export class MobileBillItemDto {
   @ApiProperty()
@@ -28,17 +26,6 @@ export class MobileBillItemDto {
   @Min(1)
   @Max(10000)
   qty!: number;
-}
-
-export class MobileBillPaymentDto {
-  @ApiProperty({ enum: MOBILE_METHODS })
-  @IsIn(MOBILE_METHODS)
-  method!: (typeof MOBILE_METHODS)[number];
-
-  @ApiProperty({ description: 'Received now. 0 for credit.' })
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  amount!: number;
 }
 
 export class CreateMobileBillDto {
@@ -90,8 +77,8 @@ export class CreateMobileBillDto {
   @Max(10000)
   jarsReturned!: number;
 
-  @ApiProperty({ type: MobileBillPaymentDto })
+  @ApiProperty({ type: MobilePaymentDto, description: 'All 0 = credit' })
   @ValidateNested()
-  @Type(() => MobileBillPaymentDto)
-  payment!: MobileBillPaymentDto;
+  @Type(() => MobilePaymentDto)
+  payment!: MobilePaymentDto;
 }

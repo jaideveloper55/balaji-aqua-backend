@@ -294,6 +294,11 @@ export class CustomersService {
 
   async remove(id: string, companyId: string) {
     const customer = await this.findOne(id, companyId);
+    if (customer.jarsHeld > 0) {
+      throw new ConflictException(
+        `${customer.name} still has ${customer.jarsHeld} jars. Collect them or mark them lost first.`,
+      );
+    }
 
     await this.prisma.$transaction(async (tx) => {
       await tx.customerLedger.deleteMany({

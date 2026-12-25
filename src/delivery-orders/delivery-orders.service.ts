@@ -15,6 +15,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
+import { PushService } from '../notifications/push.service';
 import type { CreateInvoiceDto } from '../billing/dto/billing.dto';
 import { customerRates } from '../customers/customer-rates';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -27,12 +28,14 @@ import {
   CancelDeliveryOrderDto,
   DeliverOrderDto,
   DeliveredLineDto,
+  FailedDeliveryDto,
 } from './dto/deliver-order.dto';
 import { QueryDeliveryOrdersDto } from './dto/query-delivery-orders.dto';
 import {
   dateToDay,
   dayToDate,
   nowTimeIST,
+  shortDay,
   slotText,
   todayIST,
 } from './delivery-time';
@@ -81,6 +84,12 @@ const fullName = (u: { firstName: string; lastName: string }) =>
 const formatOrderNo = (seq: number) => `ORD-${String(seq).padStart(4, '0')}`;
 const isDeliveryBoy = (u: Pick<JwtPayload, 'role'>) =>
   u.role === Role.DELIVERY_BOY;
+/** A new plan (day, slot or delivery boy) starts clean. */
+const NO_FAILED_ATTEMPT = {
+  failedReason: null,
+  failedAt: null,
+  failedById: null,
+};
 const isUniqueViolation = (e: unknown) =>
   e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
 
@@ -132,6 +141,11 @@ export function toOrderView(o: OrderRow, now = new Date()) {
     stockReserved: o.stockReserved,
     cancelReason: o.cancelReason,
     cancelledAt: o.cancelledAt,
+    // The last try that did not work; the order is still waiting
+    failedAttempt:
+      pending && o.failedReason
+        ? { reason: o.failedReason, at: o.failedAt }
+        : null,
     deliveredAt: o.deliveredAt,
     bill: o.invoice
       ? {
@@ -154,6 +168,7 @@ export class DeliveryOrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly billing: BillingService,
+    private readonly push: PushService,
   ) {}
 
   // ─── CREATE ──────────────────────────────────────────────────────────────
@@ -164,7 +179,7 @@ export class DeliveryOrdersService {
     // Two people saving at once can pick the same seq; the unique index catches it, so retry.
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.prisma.$transaction(async (tx) => {
+        const saved = await this.prisma.$transaction(async (tx) => {
           await this.assertCustomer(tx, dto.customerId, companyId);
           if (dto.assignedToId) {
             await this.assertDeliveryBoy(tx, dto.assignedToId, companyId);
@@ -198,6 +213,8 @@ export class DeliveryOrdersService {
           });
           return toOrderView(created);
         });
+        this.alertDeliveryBoy(saved, null);
+        return saved;
       } catch (e) {
         if (isUniqueViolation(e) && attempt < 3) continue;
         throw e;
@@ -392,8 +409,10 @@ export class DeliveryOrdersService {
   // ─── EDIT (pending only) ─────────────────────────────────────────────────
   // Rule: undefined = keep as is, null = clear (slot, delivery boy, note).
   async update(id: string, dto: UpdateDeliveryOrderDto, companyId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    let before: string | null = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const order = await this.lockPending(tx, id, companyId);
+      before = order.assignedToId;
       const data: Prisma.DeliveryOrderUncheckedUpdateInput = {};
 
       const customerId = dto.customerId ?? order.customerId;
@@ -409,6 +428,7 @@ export class DeliveryOrdersService {
       ) {
         this.assertBookableDay(dto.deliveryDate); // rescheduling must move forward
         data.deliveryDate = dayToDate(dto.deliveryDate);
+        Object.assign(data, NO_FAILED_ATTEMPT);
       }
 
       if (dto.slotFrom !== undefined || dto.slotTo !== undefined) {
@@ -417,12 +437,16 @@ export class DeliveryOrdersService {
         this.assertSlot(from ?? null, to ?? null);
         data.slotFrom = from ?? null;
         data.slotTo = to ?? null;
+        if (data.slotFrom !== order.slotFrom || data.slotTo !== order.slotTo)
+          Object.assign(data, NO_FAILED_ATTEMPT);
       }
 
       if (dto.assignedToId !== undefined) {
         if (dto.assignedToId)
           await this.assertDeliveryBoy(tx, dto.assignedToId, companyId);
         data.assignedToId = dto.assignedToId || null;
+        if (data.assignedToId !== order.assignedToId)
+          Object.assign(data, NO_FAILED_ATTEMPT);
       }
 
       if (dto.note !== undefined) data.note = dto.note?.trim() || null;
@@ -458,21 +482,44 @@ export class DeliveryOrdersService {
       });
       return toOrderView(updated);
     });
+    this.alertDeliveryBoy(saved, before);
+    return saved;
   }
 
   // ─── ASSIGN / UN-ASSIGN ──────────────────────────────────────────────────
   async assign(id: string, assignedToId: string | null, companyId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    let before: string | null = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const order = await this.lockPending(tx, id, companyId);
+      before = order.assignedToId;
       if (assignedToId)
         await this.assertDeliveryBoy(tx, assignedToId, companyId);
 
       const updated = await tx.deliveryOrder.update({
         where: { id: order.id },
-        data: { assignedToId: assignedToId || null },
+        data: {
+          assignedToId: assignedToId || null,
+          ...((assignedToId || null) !== order.assignedToId &&
+            NO_FAILED_ATTEMPT),
+        },
         include: orderInclude,
       });
       return toOrderView(updated);
+    });
+    this.alertDeliveryBoy(saved, before);
+    return saved;
+  }
+
+  /** Tell the phone of a newly assigned delivery boy. Runs on its own: saving doesn't wait. */
+  private alertDeliveryBoy(order: DeliveryOrderView, before: string | null) {
+    const boyId = order.assignedTo?.id;
+    if (!boyId || boyId === before) return;
+    const items = order.items.map((i) => `${i.qty} × ${i.name}`).join(', ');
+    void this.push.sendToUser(boyId, {
+      title: `New order: ${order.customer.name}`,
+      body: `${[shortDay(order.deliveryDate), order.slot]
+        .filter(Boolean)
+        .join(', ')} · ${items}`,
     });
   }
 
@@ -511,6 +558,29 @@ export class DeliveryOrdersService {
           cancelReason: dto.reason.trim(),
           cancelledAt: new Date(),
           cancelledById: userId,
+        },
+        include: orderInclude,
+      });
+      return toOrderView(updated);
+    });
+  }
+
+  // ─── COULD NOT DELIVER ───────────────────────────────────────────────────
+  // The order stays pending and keeps its stock: the office decides what happens next.
+  async markFailed(
+    id: string,
+    dto: FailedDeliveryDto,
+    companyId: string,
+    user: JwtPayload,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const order = await this.lockForDelivery(tx, id, companyId, user);
+      const updated = await tx.deliveryOrder.update({
+        where: { id: order.id },
+        data: {
+          failedReason: dto.reason,
+          failedAt: new Date(),
+          failedById: user.sub,
         },
         include: orderInclude,
       });
@@ -573,8 +643,8 @@ export class DeliveryOrdersService {
 
   // ─── shared with mobile bills ────────────────────────────────────────────
 
-  /** Lock an order that `user` may deliver now, and free the stock it held. */
-  async openForDelivery(
+  /** Lock a pending order that `user` may deliver. */
+  private async lockForDelivery(
     tx: Prisma.TransactionClient,
     id: string,
     companyId: string,
@@ -591,6 +661,17 @@ export class DeliveryOrdersService {
         `Order ${order.orderNo} is already ${order.status.toLowerCase()}`,
       );
     }
+    return order;
+  }
+
+  /** Lock an order that `user` may deliver now, and free the stock it held. */
+  async openForDelivery(
+    tx: Prisma.TransactionClient,
+    id: string,
+    companyId: string,
+    user: Pick<JwtPayload, 'sub' | 'role'>,
+  ) {
+    const order = await this.lockForDelivery(tx, id, companyId, user);
     // Release the hold first: the bill then takes the delivered units out of stock
     // (Billing only counts stock - reserved, so the held units must be free again).
     if (order.stockReserved)
