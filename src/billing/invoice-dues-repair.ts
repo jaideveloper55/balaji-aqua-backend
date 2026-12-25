@@ -1,4 +1,5 @@
 import { InvoiceStatus, Prisma } from '@prisma/client';
+import { createDatedLedgerEntry } from './customer-ledger';
 
 /**
  * Receipts saved before 25 Oct 2026 without an invoice lowered the customer's
@@ -41,6 +42,8 @@ export interface RepairPlan {
   unusedReceipts: number;
   changes: InvoiceChange[];
   reason?: string;
+  /** Set only by a checked correction: the due to save and why it moves. */
+  correction?: { customerDue: number; adjustment: number };
 }
 
 const cents = (value: number) => Math.round(value * 100);
@@ -155,11 +158,98 @@ export function planInvoiceDuesRepair(input: RepairInput): RepairPlan {
   return { ...plan, status: 'REPAIR', changes };
 }
 
-/** Reads one customer and, when `apply` is true, saves the repair. */
+/**
+ * For an account a person has checked: every open bill except `keepOpen` was
+ * paid by receipts already saved. Marks those bills paid and brings the due back
+ * to what the kept bills still owe. Receipts must cover every bill it closes.
+ */
+export function planCheckedCorrection(
+  input: RepairInput,
+  keepOpen: string[],
+): RepairPlan {
+  const base = planInvoiceDuesRepair(input);
+  const review = (reason: string): RepairPlan => ({
+    ...base,
+    status: 'REVIEW',
+    changes: [],
+    reason,
+  });
+  const open = input.invoices.filter(
+    (i) =>
+      (i.status === InvoiceStatus.CONFIRMED ||
+        i.status === InvoiceStatus.PARTIAL) &&
+      cents(i.balanceDue) > 0,
+  );
+  const missing = keepOpen.filter(
+    (no) => !open.some((i) => i.invoiceNumber === no),
+  );
+  if (missing.length) {
+    return review(`Not an open bill of this customer: ${missing.join(', ')}.`);
+  }
+  const closing = open.filter((i) => !keepOpen.includes(i.invoiceNumber));
+  const eventBill = closing.find((i) => i.eventOrderId);
+  if (eventBill) {
+    return review(
+      `${eventBill.invoiceNumber} is an event bill. Settle it in Events.`,
+    );
+  }
+  const broken = closing.find(
+    (i) => cents(i.paidAmount) + cents(i.balanceDue) !== cents(i.totalAmount),
+  );
+  if (broken) {
+    return review(`${broken.invoiceNumber}: paid + balance is not its total.`);
+  }
+  const closingDue = sum(closing, (i) => i.balanceDue);
+  if (closingDue > cents(base.unusedReceipts)) {
+    return review(
+      `The bills to close need ₹${closingDue / 100}, but only ₹${base.unusedReceipts} of receipts are unused.`,
+    );
+  }
+  const due = cents(input.outstandingBalance);
+  const ledgerDue =
+    sum(input.ledger, (l) => l.debitAmount) -
+    sum(input.ledger, (l) => l.creditAmount);
+  if (due !== ledgerDue) {
+    return review('The due and the ledger do not agree.');
+  }
+  const newDue = sum(open, (i) => i.balanceDue) - closingDue;
+  if (newDue < due) {
+    return review('This would lower the due. Record a payment instead.');
+  }
+  if (!closing.length && newDue === due) {
+    return { ...base, status: 'OK', changes: [], reason: undefined };
+  }
+  return {
+    ...base,
+    status: 'REPAIR',
+    reason: undefined,
+    changes: closing.map((i) => ({
+      id: i.id,
+      invoiceNumber: i.invoiceNumber,
+      before: {
+        paidAmount: i.paidAmount,
+        balanceDue: i.balanceDue,
+        status: i.status,
+      },
+      after: {
+        paidAmount: i.totalAmount,
+        balanceDue: 0,
+        status: InvoiceStatus.PAID,
+      },
+    })),
+    correction: { customerDue: newDue / 100, adjustment: (newDue - due) / 100 },
+  };
+}
+
+/**
+ * Reads one customer and, when `apply` is true, saves the repair. Passing
+ * `keepOpen` asks for a checked correction instead of the automatic repair.
+ */
 export async function repairInvoiceDues(
   tx: Prisma.TransactionClient,
   customerId: string,
   apply: boolean,
+  keepOpen?: string[],
 ): Promise<RepairPlan> {
   if (apply) {
     // Block bills and payments for this customer until the repair is saved.
@@ -187,18 +277,44 @@ export async function repairInvoiceDues(
       },
     },
   });
-  const plan = planInvoiceDuesRepair({
+  const input: RepairInput = {
     outstandingBalance: customer.outstandingBalance,
     invoices: customer.invoices,
     ledger: customer.ledger,
     accountPayments: customer.payments,
-  });
+  };
+  const plan = keepOpen
+    ? planCheckedCorrection(input, keepOpen)
+    : planInvoiceDuesRepair(input);
   if (apply) {
     for (const change of plan.changes) {
       await tx.invoice.update({
         where: { id: change.id, companyId: customer.companyId },
         data: change.after,
       });
+    }
+    if (plan.correction && plan.correction.adjustment > 0) {
+      const { customerDue, adjustment } = plan.correction;
+      await tx.customer.update({
+        where: { id: customerId },
+        data: { outstandingBalance: customerDue },
+      });
+      // A visible entry, so the old rows stay exactly as they were recorded.
+      const now = new Date();
+      await createDatedLedgerEntry(
+        tx,
+        {
+          customerId,
+          companyId: customer.companyId,
+          entryType: 'DEBIT_NOTE',
+          referenceNo: `ADJ-${now.toISOString().slice(0, 10).replace(/-/g, '')}`,
+          description: 'Balance correction: dues missing from the ledger',
+          debitAmount: adjustment,
+          creditAmount: 0,
+          entryDate: now,
+        },
+        customerDue,
+      );
     }
   }
   return plan;

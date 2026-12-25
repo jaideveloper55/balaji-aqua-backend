@@ -67,7 +67,7 @@ describe('Missed bill creation', () => {
       },
       stockMovement: { create: jest.fn() },
       payment: {
-        create: jest.fn(),
+        create: jest.fn().mockResolvedValue({ id: "payment-1" }),
         findFirst: jest.fn().mockResolvedValue(null),
       },
       customer: {

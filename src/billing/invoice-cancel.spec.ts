@@ -59,6 +59,7 @@ describe('Cancelling an invoice', () => {
         }),
       },
       stockMovement: { create: jest.fn() },
+      mobileBill: { findUnique: jest.fn().mockResolvedValue(null) },
     };
     const prisma = {
       $transaction: jest.fn().mockImplementation((fn) => fn(tx)),

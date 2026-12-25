@@ -41,3 +41,15 @@ export function slotText(
     ? `${a.text}–${b.text} ${b.ap}`
     : `${a.text} ${a.ap}–${b.text} ${b.ap}`;
 }
+
+/** "Today", "Tomorrow" or "27 Dec". */
+export function shortDay(day: string, now = new Date()): string {
+  if (day === todayIST(now)) return 'Today';
+  if (day === todayIST(new Date(now.getTime() + 24 * 60 * 60 * 1000)))
+    return 'Tomorrow';
+  return dayToDate(day).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
+  });
+}

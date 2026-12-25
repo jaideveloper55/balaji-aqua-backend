@@ -423,18 +423,26 @@ export class BillingService {
 
         const [updated] = await tx.product.updateManyAndReturn({
           where: {
-            id: item.productId, companyId, status: ProductStatus.ACTIVE,
-            stock: p.stock, reserved: p.reserved,
+            id: item.productId,
+            companyId,
+            status: ProductStatus.ACTIVE,
+            stock: p.stock,
+            reserved: p.reserved,
           },
           data: {
             stock: newStock,
 
-            status: newStock === 0 ? ProductStatus.OUT_OF_STOCK : ProductStatus.ACTIVE,
+            status:
+              newStock === 0
+                ? ProductStatus.OUT_OF_STOCK
+                : ProductStatus.ACTIVE,
           },
           select: { id: true, name: true, sku: true, unit: true, stock: true },
         });
         if (!updated) {
-          throw new BadRequestException(`Stock changed for "${p.name}". Refresh and retry.`);
+          throw new BadRequestException(
+            `Stock changed for "${p.name}". Refresh and retry.`,
+          );
         }
 
         await tx.stockMovement.create({
@@ -676,6 +684,7 @@ export class BillingService {
         where: { id },
         data: { status: InvoiceStatus.CANCELLED, balanceDue: 0 },
       });
+      await this.undoJars(tx, id, invoice.customerId);
 
       if (invoice.customerId) {
         await tx.customer.update({
@@ -801,50 +810,110 @@ export class BillingService {
     companyId: string,
     userId: string,
   ) {
+    const { paymentNumber } = await this.prisma.$transaction((tx) =>
+      this.recordPayment(tx, dto, companyId, userId),
+    );
+
+    return {
+      message: 'Payment recorded successfully',
+      paymentNumber,
+    };
+  }
+
+  /** The payment itself, inside the caller's transaction. */
+  async recordPayment(
+    tx: Prisma.TransactionClient,
+    dto: CreatePaymentDto,
+    companyId: string,
+    userId: string,
+  ): Promise<{ id: string; paymentNumber: string }> {
     const paymentDate = dto.paymentDate
       ? new Date(dto.paymentDate)
       : new Date();
 
-    const paymentNumber = await this.prisma.$transaction(async (tx) => {
-      // Every check below runs on locked rows, so a second payment sent at the
-      // same moment waits and then sees what the first one already paid.
-      const { invoice, customer } = await this.lockPaymentTarget(
-        tx,
-        dto,
-        companyId,
-      );
-      const customerId = dto.customerId ?? invoice?.customerId ?? null;
+    // Every check below runs on locked rows, so a second payment sent at the
+    // same moment waits and then sees what the first one already paid.
+    const { invoice, customer } = await this.lockPaymentTarget(
+      tx,
+      dto,
+      companyId,
+    );
+    const customerId = dto.customerId ?? invoice?.customerId ?? null;
 
-      const paymentNumber = await this.generatePaymentNumber(
-        tx,
+    const paymentNumber = await this.generatePaymentNumber(
+      tx,
+      companyId,
+      paymentDate,
+    );
+
+    const payment = await tx.payment.create({
+      data: {
+        paymentNumber,
+        customerId,
+        invoiceId: invoice?.id ?? null,
         companyId,
+        createdById: userId,
+        amount: dto.amount,
+        paymentMode: dto.paymentMode,
+        referenceId: dto.referenceId ?? null,
+        notes: dto.notes ?? null,
         paymentDate,
+      },
+    });
+
+    if (invoice) {
+      const newPaid = Number((invoice.paidAmount + dto.amount).toFixed(2));
+      const newBalance = Math.max(
+        0,
+        Number((invoice.totalAmount - newPaid).toFixed(2)),
       );
 
-      const payment = await tx.payment.create({
+      await tx.invoice.update({
+        where: { id: invoice.id },
         data: {
-          paymentNumber,
-          customerId,
-          invoiceId: invoice?.id ?? null,
-          companyId,
-          createdById: userId,
-          amount: dto.amount,
-          paymentMode: dto.paymentMode,
-          referenceId: dto.referenceId ?? null,
-          notes: dto.notes ?? null,
-          paymentDate,
+          paidAmount: newPaid,
+          balanceDue: newBalance,
+          status:
+            newBalance <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
         },
       });
 
-      if (invoice) {
-        const newPaid = Number((invoice.paidAmount + dto.amount).toFixed(2));
+      if (invoice.eventOrderId) {
+        await this.recordEventReceipt(
+          tx,
+          invoice.eventOrderId,
+          payment,
+          newPaid,
+        );
+      }
+    } else if (customer) {
+      // Apply an account payment to the customer's oldest outstanding invoices.
+      let remaining = dto.amount;
+
+      const openInvoices = await tx.invoice.findMany({
+        where: {
+          companyId,
+          customerId: customer.id,
+          status: {
+            in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL],
+          },
+          balanceDue: { gt: 0 },
+        },
+        orderBy: { invoiceDate: 'asc' },
+      });
+
+      for (const inv of openInvoices) {
+        if (remaining <= 0.01) break;
+
+        const apply = Math.min(remaining, inv.balanceDue);
+        const newPaid = Number((inv.paidAmount + apply).toFixed(2));
         const newBalance = Math.max(
           0,
-          Number((invoice.totalAmount - newPaid).toFixed(2)),
+          Number((inv.totalAmount - newPaid).toFixed(2)),
         );
 
         await tx.invoice.update({
-          where: { id: invoice.id },
+          where: { id: inv.id },
           data: {
             paidAmount: newPaid,
             balanceDue: newBalance,
@@ -852,94 +921,44 @@ export class BillingService {
               newBalance <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
           },
         });
-
-        if (invoice.eventOrderId) {
-          await this.recordEventReceipt(
-            tx,
-            invoice.eventOrderId,
-            payment,
-            newPaid,
-          );
+        if (inv.eventOrderId) {
+          await this.syncEventPaid(tx, companyId, inv.eventOrderId, newPaid);
         }
-      } else if (customer) {
-        // Apply an account payment to the customer's oldest outstanding invoices.
-        let remaining = dto.amount;
 
-        const openInvoices = await tx.invoice.findMany({
-          where: {
-            companyId,
-            customerId: customer.id,
-            status: {
-              in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL],
-            },
-            balanceDue: { gt: 0 },
-          },
-          orderBy: { invoiceDate: 'asc' },
-        });
-
-        for (const inv of openInvoices) {
-          if (remaining <= 0.01) break;
-
-          const apply = Math.min(remaining, inv.balanceDue);
-          const newPaid = Number((inv.paidAmount + apply).toFixed(2));
-          const newBalance = Math.max(
-            0,
-            Number((inv.totalAmount - newPaid).toFixed(2)),
-          );
-
-          await tx.invoice.update({
-            where: { id: inv.id },
-            data: {
-              paidAmount: newPaid,
-              balanceDue: newBalance,
-              status:
-                newBalance <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL,
-            },
-          });
-          if (inv.eventOrderId) {
-            await this.syncEventPaid(tx, companyId, inv.eventOrderId, newPaid);
-          }
-
-          remaining = Number((remaining - apply).toFixed(2));
-        }
+        remaining = Number((remaining - apply).toFixed(2));
       }
+    }
 
-      // Only registered customers have an outstanding balance and ledger.
-      if (customerId) {
-        const updatedCustomer = await tx.customer.update({
-          where: { id: customerId },
-          data: {
-            outstandingBalance: { decrement: dto.amount },
-          },
-          select: { outstandingBalance: true },
-        });
+    // Only registered customers have an outstanding balance and ledger.
+    if (customerId) {
+      const updatedCustomer = await tx.customer.update({
+        where: { id: customerId },
+        data: {
+          outstandingBalance: { decrement: dto.amount },
+        },
+        select: { outstandingBalance: true },
+      });
 
-        await createDatedLedgerEntry(
-          tx,
-          {
-            customerId,
-            companyId,
-            entryType: 'PAYMENT',
-            paymentMode: dto.paymentMode,
-            referenceNo: paymentNumber,
-            description: invoice
-              ? `Payment against ${invoice.invoiceNumber}`
-              : 'Payment against outstanding balance',
-            debitAmount: 0,
-            creditAmount: dto.amount,
-            entryDate: paymentDate,
-          },
-          updatedCustomer.outstandingBalance,
-        );
-      }
+      await createDatedLedgerEntry(
+        tx,
+        {
+          customerId,
+          companyId,
+          entryType: 'PAYMENT',
+          paymentMode: dto.paymentMode,
+          referenceNo: paymentNumber,
+          description: invoice
+            ? `Payment against ${invoice.invoiceNumber}`
+            : 'Payment against outstanding balance',
+          debitAmount: 0,
+          creditAmount: dto.amount,
+          entryDate: paymentDate,
+        },
+        updatedCustomer.outstandingBalance,
+      );
+    }
 
-      return paymentNumber;
-    });
-
-    return {
-      message: 'Payment recorded successfully',
-      paymentNumber,
-    };
+    return { id: payment.id, paymentNumber };
   }
 
   /** Lock and validate what a new payment pays: one invoice, or an account. */
@@ -996,6 +1015,23 @@ export class BillingService {
     return { invoice: null, customer };
   }
 
+  /** A cancelled mobile bill also takes back the jars it moved. */
+  private async undoJars(
+    tx: Prisma.TransactionClient,
+    invoiceId: string,
+    customerId: string | null,
+  ) {
+    const bill = await tx.mobileBill.findUnique({ where: { invoiceId } });
+    if (!bill || !customerId) return;
+    await tx.jarEntry.deleteMany({ where: { invoiceId } });
+    const change = bill.jarsReturned - bill.jarsGiven;
+    if (change === 0) return;
+    await tx.$executeRaw`
+      UPDATE customers
+      SET "jarsHeld" = GREATEST(0, "jarsHeld" + ${change}), "updatedAt" = NOW()
+      WHERE id = ${customerId}`;
+  }
+
   /** Lock a customer's unpaid bills (and their events) before the customer. */
   async lockOpenInvoices(
     tx: Prisma.TransactionClient,
@@ -1027,7 +1063,8 @@ export class BillingService {
         amount: payment.amount,
         paymentMode: payment.paymentMode,
         referenceId: payment.referenceId,
-        notes: payment.notes ?? `Received in Billing (${payment.paymentNumber})`,
+        notes:
+          payment.notes ?? `Received in Billing (${payment.paymentNumber})`,
         paymentDate: payment.paymentDate,
         companyId: payment.companyId,
         createdById: payment.createdById,
@@ -2012,6 +2049,8 @@ export class BillingService {
         // Cancellation already restored the goods. Never restock them twice.
         const itemsToRestore =
           invoice.status === InvoiceStatus.CANCELLED ? [] : invoice.items;
+        if (invoice.status !== InvoiceStatus.CANCELLED)
+          await this.undoJars(tx, invoice.id, invoice.customerId);
         for (const item of itemsToRestore) {
           const updated = await tx.product.update({
             where: { id: item.productId },

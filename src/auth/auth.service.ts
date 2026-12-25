@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { Role, MenuKey } from '@prisma/client';
+import { Role, MenuKey, Prisma } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -32,23 +32,7 @@ export class AuthService {
   async login(dto: LoginDto) {
     this.logger.log(`Login attempt: ${dto.email}`);
 
-    const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-      include: {
-        userCompanies: {
-          include: {
-            company: {
-              select: {
-                id: true,
-                name: true,
-                type: true,
-                isActive: true,
-              },
-            },
-          },
-        },
-      },
-    });
+    const user = await this.findUserForLogin(dto.email);
 
     // Generic message — no info leak about which field is wrong
     if (!user) throw new UnauthorizedException('Invalid email or password');
@@ -302,6 +286,36 @@ export class AuthService {
   }
 
   // ─── PRIVATE HELPERS ──────────────────────────────────────────────────────
+
+  // Phones send emails in lowercase, but older accounts may be saved as "Ravi@Gmail.com".
+  // An exact match wins; otherwise ignore case, only if exactly one account matches.
+  private async findUserForLogin(email: string) {
+    const include = {
+      userCompanies: {
+        include: {
+          company: {
+            select: { id: true, name: true, type: true, isActive: true },
+          },
+        },
+      },
+    } satisfies Prisma.UserInclude;
+
+    const exact = await this.prisma.user.findUnique({
+      where: { email },
+      include,
+    });
+    if (exact) return exact;
+
+    const similar = await this.prisma.user.findMany({
+      where: { email: { equals: email, mode: 'insensitive' } },
+      include,
+    });
+    // Compare again here: the database may treat "_" in an email as a wildcard
+    const matches = similar.filter(
+      (u) => u.email.toLowerCase() === email.toLowerCase(),
+    );
+    return matches.length === 1 ? matches[0] : null;
+  }
 
   // Generate access + refresh tokens in parallel
   private async generateTokens(payload: JwtPayload) {

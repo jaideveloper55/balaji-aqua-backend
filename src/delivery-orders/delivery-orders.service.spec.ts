@@ -109,7 +109,11 @@ function setup(
       .mockResolvedValue({ id: 'inv1', invoiceNumber: 'INV-20261217-001' }),
     notifyInvoiceStock: jest.fn(),
   };
-  const service = new DeliveryOrdersService(prisma as any, billing as any);
+  const service = new DeliveryOrdersService(
+    prisma as any,
+    billing as any,
+    { sendToUser: jest.fn() } as any,
+  );
   return { service, tx, prisma, billing };
 }
 

@@ -121,12 +121,13 @@ model Company {
   recurringExpenses     RecurringExpense[]
   pettyCashTransactions PettyCashTransaction[]
   pettyCashBox          PettyCashBox?
-
-  @@map("companies")
   EventOrder EventOrder[]
   deliveryOrders DeliveryOrder[]
   productionBatches ProductionBatch[]
   qualityChecks     QualityCheck[]
+  jarEntries            JarEntry[]
+
+  @@map("companies")
 }
 
 //  USER 
@@ -155,16 +156,22 @@ model User {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-
-  @@index([email])
-  @@index([companyId, role])
-  @@map("users")
   EventOrder EventOrder[] @relation("EventOrderCreatedBy")
   EventOrderPayment EventOrderPayment[] @relation("EventPaymentCreatedBy")
   deliveryOrdersCreated  DeliveryOrder[] @relation("DeliveryOrderCreatedBy")
   deliveryOrdersAssigned DeliveryOrder[] @relation("DeliveryOrderAssignee")
   productionBatches ProductionBatch[]
   qualityChecks     QualityCheck[]
+  jarEntriesDriven       JarEntry[]          @relation("JarEntryDriver")
+  jarEntriesCreated      JarEntry[]          @relation("JarEntryCreatedBy")
+
+  mobileCollections MobileCollection[]
+
+  @@index([email])
+  @@index([companyId, role])
+  @@map("users")
+
+  mobileDevices MobileDevice[]
 }
 
 // USER COMPANY JOIN TABLE 
@@ -206,6 +213,8 @@ model Customer {
   landmark     String?
 
   outstandingBalance Float @default(0)
+  jarsHeld           Int   @default(0) // returnable jars this customer has now
+  jarLimit           Int? // most jars they should hold; null = no limit
 
   companyId String
   company   Company @relation(fields: [companyId], references: [id])
@@ -218,14 +227,17 @@ model Customer {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  EventOrder     EventOrder[]
+  deliveryOrders DeliveryOrder[]
+  jarEntries     JarEntry[]
+
+  mobileCollections MobileCollection[]
 
   @@unique([customerCode, companyId])
   @@unique([phone, companyId])
   @@index([companyId])
   @@index([companyId, status])
   @@map("customers")
-  EventOrder EventOrder[]
-  deliveryOrders DeliveryOrder[]
 }
 
 //  CUSTOMER PRICING 
@@ -307,8 +319,6 @@ model Category {
   @@map("categories")
 }
 
-
-
 //  PRODUCT
 
 model Product {
@@ -322,6 +332,7 @@ model Product {
   status ProductStatus @default(ACTIVE)
 
   isSellable Boolean @default(true)
+  isJar      Boolean @default(false) // sold in a returnable jar
 
   consumesBom Boolean @default(false)
 
@@ -358,17 +369,16 @@ model Product {
 
   bom        BomItem[] @relation("ProductBom")
 
-
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  BomItem BomItem[] @relation("RawMaterialBom")
 
   @@unique([sku, companyId])
   @@index([companyId])
   @@index([companyId, status])
   @@index([categoryId])
   @@map("products")
-
-  BomItem BomItem[] @relation("RawMaterialBom")
 }
 
 model BomItem {
@@ -423,12 +433,15 @@ model Invoice {
   gstRate    Float   @default(18) // GST % used (18% default in India)
   notes      String?
 
-
   eventOrderId String?     @unique
   eventOrder   EventOrder? @relation(fields: [eventOrderId], references: [id])
 
   // Set when this bill was made by completing a delivery order
   deliveryOrder DeliveryOrder?
+  // Set when this bill was made in the mobile app
+  mobileBill    MobileBill?
+  // The jars that bill moved
+  jarEntry      JarEntry?
 
   items    InvoiceItem[]
   payments Payment[]
@@ -514,11 +527,16 @@ model Payment {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  // Set when the mobile app collected this money without a sale
+  mobileCollectionId String?
+  mobileCollection   MobileCollection? @relation(fields: [mobileCollectionId], references: [id], onDelete: SetNull)
+
   @@unique([paymentNumber, companyId])
   @@index([companyId])
   @@index([companyId, paymentDate])
   @@index([customerId])
   @@index([invoiceId])
+  @@index([mobileCollectionId])
   @@map("payments")
 }
 
@@ -882,8 +900,6 @@ model ProductBom {
   @@map("product_boms")
 }
 
-
-
 //  EVENT ORDER ENUMS
 
 enum EventType {
@@ -911,7 +927,6 @@ enum EventPaymentStatus {
   PAID     
 }
 
-
 enum EventCancellationReason {
   CUSTOMER_POSTPONED
   CUSTOMER_CANCELLED
@@ -920,7 +935,6 @@ enum EventCancellationReason {
   STOCK_UNAVAILABLE
   OTHER
 }
-
 
 //  EVENT ORDER
 
@@ -935,7 +949,6 @@ model EventOrder {
   eventDate      DateTime
   deliveryTime   String
   pickupTime     String?
-
 
   customerId    String?
   customer      Customer? @relation(fields: [customerId], references: [id])
@@ -956,7 +969,6 @@ model EventOrder {
   payments EventOrderPayment[]
   invoice  Invoice?
 
-
  // Pricing
   subtotal        Float @default(0) 
   discount        Float @default(0) 
@@ -972,7 +984,6 @@ model EventOrder {
  // Status
   status        EventOrderStatus   @default(DRAFT)
   paymentStatus EventPaymentStatus @default(UNPAID)
-
 
   reservationReleased Boolean @default(false)
 
@@ -1000,9 +1011,7 @@ model EventOrder {
   @@index([companyId, eventDate])
   @@index([customerId])
   @@map("event_orders")
-
 }
-
 
 // EVENT ORDER ITEMS
 
@@ -1031,10 +1040,7 @@ model EventOrderItem {
   @@index([companyId])
   @@index([productId])
   @@map("event_order_items")
-
 }
-
-
 
 //  EVENT ORDER PAYMENTS
 
@@ -1060,10 +1066,7 @@ createdAt DateTime @default(now())
 @@index([companyId])
 @@index([eventOrderId])
 @@map("event_order_payments")
-
 }
-
-
 
 model RoleMenuPermission {
   id        String   @id @default(cuid())
@@ -1078,8 +1081,6 @@ model RoleMenuPermission {
   @@map("role_menu_permissions")
 }
 
-
-
 enum MenuKey {
   DASHBOARD
   CUSTOMER_MANAGEMENT
@@ -1090,8 +1091,8 @@ enum MenuKey {
   EXPENSES
   DELIVERY  
   PRODUCTION
+  JAR_TRACKING
 }
-
 
 // ─── DELIVERY ORDERS ────────────────────────────────────────────────────────
 // Day-to-day doorstep orders (cans, bottle boxes). Booked by the office,
@@ -1128,6 +1129,12 @@ model DeliveryOrder {
   cancelReason  String?
   cancelledAt   DateTime?
   cancelledById String?
+
+  // The last try that did not work ("Shop closed"). The order stays PENDING; a new day,
+  // slot or delivery boy clears it.
+  failedReason String?
+  failedAt     DateTime?
+  failedById   String?
 
   // True while this pending order holds its items in Product.reserved (booking takes the units
   // out of "available"; delivery or cancel gives them back). Orders booked before reservations
@@ -1180,7 +1187,6 @@ model DeliveryOrderItem {
   @@index([productId])
   @@map("delivery_order_items")
 }
-
 
 // ─── PRODUCTION ─────────────────────────────────────────────────────────────
 // One row per run on the filling line, plus the water tests done on it. Records the run only: product stock is not changed here.
@@ -1284,4 +1290,123 @@ model QualityCheck {
   @@index([companyId, date])
   @@index([batchId, date])
   @@map("production_quality_checks")
+}
+
+// A phone signed in to the delivery app, so it can get alerts. One phone = one user at a time.
+model MobileDevice {
+  token  String @id // Firebase's address for this phone
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("mobile_devices")
+}
+
+// ─── MOBILE BILLS ────────────────────────────────────────────────────────────
+// What the delivery app saved together with an invoice. The money columns are a snapshot
+// for the receipt: later payments or corrections in Billing don't change them.
+model MobileBill {
+  id              String @id @default(uuid())
+  companyId       String
+  createdById     String
+  clientRequestId String // made by the phone; the same id again returns the same bill
+
+  invoiceId String  @unique
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  // Received now; what is left of the bill is credit
+  cash         Float
+  upi          Float
+  previousDue  Float
+  balanceAfter Float
+
+  jarsGiven    Int @default(0)
+  jarsReturned Int @default(0)
+  jarsAfter    Int @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@unique([companyId, clientRequestId])
+  @@index([companyId, createdById, createdAt])
+  @@map("mobile_bills")
+}
+
+// Old dues and/or empty jars collected in the mobile app without a sale. The amounts are read
+// from the payments and the jar entry, so office corrections show; deleting one clears its link.
+model MobileCollection {
+  id              String @id @default(uuid())
+  companyId       String
+  clientRequestId String // made by the phone; the same id again returns the same collection
+
+  createdById String
+  createdBy   User   @relation(fields: [createdById], references: [id])
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  payments Payment[] // one for cash, one for UPI; none = only jars
+
+  jarEntryId String?   @unique
+  jarEntry   JarEntry? @relation(fields: [jarEntryId], references: [id], onDelete: SetNull)
+
+  // Just before collecting
+  previousDue  Float
+  previousJars Int
+
+  createdAt DateTime @default(now())
+
+  @@unique([companyId, clientRequestId])
+  @@index([companyId, createdById, createdAt])
+  @@index([customerId])
+  @@map("mobile_collections")
+}
+
+// ─── JAR TRACKING ────────────────────────────────────────────────────────────
+
+enum JarEntryType {
+  VISIT // full jars given and/or empties collected
+  DAMAGED
+  LOST
+  ADDED // new jars bought
+}
+
+// One jar move. Customer.jarsHeld is the running balance and changes in the same transaction.
+model JarEntry {
+  id   String       @id @default(cuid())
+  type JarEntryType
+  date DateTime     @db.Date // India calendar day
+
+  given     Int @default(0) // VISIT only
+  collected Int @default(0) // VISIT only
+  quantity  Int @default(0) // every other type
+
+  notes String?
+
+  // Null = it happened in the plant (or, on a visit, the customer was deleted)
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  driverId String?
+  driver   User?   @relation("JarEntryDriver", fields: [driverId], references: [id], onDelete: SetNull)
+
+  // Set when a mobile bill moved the jars. Undone by cancelling that bill, not by hand.
+  invoiceId String?  @unique
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdById String?
+  createdBy   User?   @relation("JarEntryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  // Set when the mobile app collected these jars without a sale
+  mobileCollection MobileCollection?
+
+  @@index([companyId, date])
+  @@index([customerId, date])
+  @@map("jar_entries")
 }

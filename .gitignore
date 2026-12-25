@@ -5,3 +5,5 @@ dist/
 *.log
 coverage/
 .DS_Store
+# Firebase private key (phone alerts)
+firebase-key*.json

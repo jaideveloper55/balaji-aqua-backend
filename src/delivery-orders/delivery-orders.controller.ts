@@ -34,6 +34,7 @@ import {
 import {
   CancelDeliveryOrderDto,
   DeliverOrderDto,
+  FailedDeliveryDto,
 } from './dto/deliver-order.dto';
 import {
   DeliveryOptionsQueryDto,
@@ -161,6 +162,22 @@ export class DeliveryOrdersController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.service.deliver(id, dto, companyId, user);
+  }
+
+  @Post(':id/failed')
+  @Roles(...EVERYONE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Could not deliver: saves the reason, the order stays pending',
+  })
+  @ApiResponse({ status: 409, description: 'Already delivered or cancelled' })
+  markFailed(
+    @Param('id') id: string,
+    @Body() dto: FailedDeliveryDto,
+    @CurrentCompany() companyId: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.service.markFailed(id, dto, companyId, user);
   }
 
   @Post(':id/cancel')

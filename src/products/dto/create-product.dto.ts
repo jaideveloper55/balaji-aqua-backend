@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ProductStatus, ProductUnit } from '@prisma/client';
 import {
+  IsBoolean,
   IsEnum,
   IsInt,
   IsNotEmpty,
@@ -119,4 +120,12 @@ export class CreateProductDto {
   @IsInt()
   @Min(0)
   minStock?: number;
+
+  @ApiPropertyOptional({
+    description: 'Sold in a returnable jar (the mobile app counts these)',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isJar?: boolean;
 }

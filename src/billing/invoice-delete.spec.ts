@@ -88,6 +88,7 @@ describe('Deleting an entire invoice', () => {
         }),
       },
       stockMovement: { create: jest.fn() },
+      mobileBill: { findUnique: jest.fn().mockResolvedValue(null) },
       customer: {
         update: jest.fn().mockImplementation(({ data }) => {
           customer.outstandingBalance -= data.outstandingBalance.decrement;

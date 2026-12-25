@@ -1,5 +1,9 @@
 import { InvoiceStatus } from '@prisma/client';
-import { planInvoiceDuesRepair, RepairInvoice } from './invoice-dues-repair';
+import {
+  planCheckedCorrection,
+  planInvoiceDuesRepair,
+  RepairInvoice,
+} from './invoice-dues-repair';
 
 describe('Applying old on-account receipts to invoices', () => {
   const invoice = (
@@ -126,5 +130,56 @@ describe('Applying old on-account receipts to invoices', () => {
       input([invoice(3, 500, 0, { eventOrderId: 'event' })], [200]),
     );
     expect(plan).toMatchObject({ status: 'REVIEW', changes: [] });
+  });
+
+  describe('checked correction', () => {
+    // Two bills of 2,200 paid by one receipt of 4,400, whose dues later went
+    // missing from the ledger, and a newer bill that still owes 1,764.
+    const bills = () => [
+      invoice(20, 2200, 0),
+      invoice(26, 2760, 560),
+      invoice(28, 4464, 2700),
+    ];
+    const account = () => input(bills(), [4400, 4942]);
+
+    it('closes the paid bills and restores the due of the kept bill', () => {
+      const plan = planCheckedCorrection(account(), ['INV-28']);
+      expect(plan).toMatchObject({
+        status: 'REPAIR',
+        customerDue: -3178,
+        correction: { customerDue: 1764, adjustment: 4942 },
+      });
+      expect(plan.changes.map((c) => [c.invoiceNumber, c.after])).toEqual([
+        ['INV-20', { paidAmount: 2200, balanceDue: 0, status: 'PAID' }],
+        ['INV-26', { paidAmount: 2760, balanceDue: 0, status: 'PAID' }],
+      ]);
+    });
+
+    it('changes nothing on a second run', () => {
+      const data = input([invoice(28, 4464, 2700)], []);
+      expect(planCheckedCorrection(data, ['INV-28'])).toMatchObject({
+        status: 'OK',
+        changes: [],
+      });
+    });
+
+    it('refuses to close bills that receipts do not cover', () => {
+      const plan = planCheckedCorrection(input(bills(), [4399]), ['INV-28']);
+      expect(plan).toMatchObject({ status: 'REVIEW', changes: [] });
+      expect(plan.correction).toBeUndefined();
+    });
+
+    it('refuses an unknown bill number, an event bill and a mismatched due', () => {
+      expect(planCheckedCorrection(account(), ['INV-99']).status).toBe(
+        'REVIEW',
+      );
+      const event = input([invoice(3, 100, 0, { eventOrderId: 'e' })], [100]);
+      expect(planCheckedCorrection(event, []).status).toBe('REVIEW');
+      expect(
+        planCheckedCorrection({ ...account(), outstandingBalance: 0 }, [
+          'INV-28',
+        ]).status,
+      ).toBe('REVIEW');
+    });
   });
 });
