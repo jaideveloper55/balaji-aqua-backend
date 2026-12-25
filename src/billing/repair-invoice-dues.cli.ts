@@ -5,6 +5,10 @@ import { repairInvoiceDues } from './invoice-dues-repair';
  * Preview (changes nothing):
  *   node dist/src/billing/repair-invoice-dues.cli.js --company "<name>" --customer CUS-007
  * Save: add --apply. Leave out --customer to check every customer.
+ *
+ * Checked correction, for one customer whose open bills were really paid:
+ *   ... --customer CUS-007 --paid-except INV-1,INV-2   (or --paid-except none)
+ * Marks every other open bill paid and resets the due to the bills kept open.
  */
 async function main() {
   const args = process.argv.slice(2);
@@ -13,7 +17,7 @@ async function main() {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--apply') apply = true;
     else if (
-      (args[i] === '--company' || args[i] === '--customer') &&
+      ['--company', '--customer', '--paid-except'].includes(args[i]) &&
       args[i + 1] &&
       !args[i + 1].startsWith('--')
     ) {
@@ -21,6 +25,15 @@ async function main() {
     } else throw new Error(`Unknown or incomplete option: ${args[i]}`);
   }
   if (!options.company) throw new Error('--company "<name>" is required');
+  const keepOpen =
+    options['paid-except'] === undefined
+      ? undefined
+      : options['paid-except'] === 'none'
+        ? []
+        : options['paid-except'].split(',').map((no) => no.trim());
+  if (keepOpen && !options.customer) {
+    throw new Error('--paid-except needs --customer');
+  }
 
   const prisma = new PrismaClient();
   try {
@@ -46,7 +59,7 @@ async function main() {
     const count = { OK: 0, REPAIR: 0, REVIEW: 0 };
     for (const customer of customers) {
       const plan = await prisma.$transaction(
-        (tx) => repairInvoiceDues(tx, customer.id, apply),
+        (tx) => repairInvoiceDues(tx, customer.id, apply, keepOpen),
         {
           isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
           timeout: 30000,
@@ -65,6 +78,12 @@ async function main() {
           `  ${invoiceNumber}: paid ₹${before.paidAmount} -> ₹${after.paidAmount},` +
             ` balance ₹${before.balanceDue} -> ₹${after.balanceDue},` +
             ` ${before.status} -> ${after.status}`,
+        );
+      }
+      if (plan.correction) {
+        console.log(
+          `  Customer due: ₹${plan.customerDue} -> ₹${plan.correction.customerDue}` +
+            ` (ledger correction entry of ₹${plan.correction.adjustment})`,
         );
       }
     }

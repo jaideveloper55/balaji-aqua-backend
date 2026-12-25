@@ -534,7 +534,7 @@ export class CustomersService {
       ];
     }
 
-    const [entries, totals] = await Promise.all([
+    const [entries, totals, openBills] = await Promise.all([
       this.prisma.customerLedger.findMany({
         where,
         orderBy: [{ entryDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
@@ -553,6 +553,15 @@ export class CustomersService {
         },
         _count: true,
       }),
+
+      this.prisma.invoice.aggregate({
+        where: {
+          customerId,
+          companyId,
+          status: { in: ['CONFIRMED', 'PARTIAL'] },
+        },
+        _sum: { balanceDue: true },
+      }),
     ]);
 
     const totalDebit = totals._sum.debitAmount ?? 0;
@@ -567,6 +576,8 @@ export class CustomersService {
           (customer.outstandingBalance - totalDebit + totalCredit).toFixed(2),
         ),
         outstanding: customer.outstandingBalance,
+        // More than `outstanding` means some bills miss a saved payment.
+        openInvoiceDue: Number((openBills._sum.balanceDue ?? 0).toFixed(2)),
         totalEntries: totals._count,
         totalCgst: totals._sum.cgst ?? 0,
         totalSgst: totals._sum.sgst ?? 0,
