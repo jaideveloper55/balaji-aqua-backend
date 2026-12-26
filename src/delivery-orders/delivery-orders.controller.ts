@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -193,5 +194,15 @@ export class DeliveryOrdersController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.service.cancel(id, dto, companyId, user.sub);
+  }
+
+  @Delete(':id')
+  @Roles(Role.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Permanently delete an order that has no bill (Super Admin)',
+  })
+  @ApiResponse({ status: 409, description: 'The order still has a bill' })
+  remove(@Param('id') id: string, @CurrentCompany() companyId: string) {
+    return this.service.remove(id, companyId);
   }
 }

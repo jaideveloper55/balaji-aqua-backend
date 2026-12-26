@@ -506,3 +506,24 @@ describe('delivery-time', () => {
     expect(nowTimeIST(t)).toBe('01:30');
   });
 });
+
+describe('DeliveryOrdersService.remove', () => {
+  it('frees held stock and deletes an order with no bill', async () => {
+    const { service, tx } = setup(orderRow({ stockReserved: true }));
+    (tx.deliveryOrder as any).delete = jest.fn();
+    await service.remove('o1', 'co');
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2); // one per item
+    expect((tx.deliveryOrder as any).delete).toHaveBeenCalledWith({
+      where: { id: 'o1' },
+    });
+  });
+
+  it('refuses while the order has a bill', async () => {
+    const { service, tx } = setup(
+      orderRow({ status: 'DELIVERED', invoice: { invoiceNumber: 'DEL-1' } }),
+    );
+    (tx.deliveryOrder as any).delete = jest.fn();
+    await expect(service.remove('o1', 'co')).rejects.toThrow('DEL-1');
+    expect((tx.deliveryOrder as any).delete).not.toHaveBeenCalled();
+  });
+});

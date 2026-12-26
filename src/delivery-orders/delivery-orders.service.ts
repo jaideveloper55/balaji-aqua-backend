@@ -615,6 +615,23 @@ export class DeliveryOrdersService {
     });
   }
 
+  // ─── DELETE ──────────────────────────────────────────────────────────────
+  // For good. A billed order keeps its link to stock and money, so the bill goes first.
+  async remove(id: string, companyId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const order = await this.lockOrder(tx, id, companyId);
+      if (order.invoice) {
+        throw new ConflictException(
+          `Order ${order.orderNo} is billed (${order.invoice.invoiceNumber}). Delete the bill in Billing first.`,
+        );
+      }
+      if (order.stockReserved)
+        await this.releaseStock(tx, companyId, order.items);
+      await tx.deliveryOrder.delete({ where: { id: order.id } });
+      return { id: order.id, orderNo: order.orderNo };
+    });
+  }
+
   // ─── COULD NOT DELIVER ───────────────────────────────────────────────────
   // The order stays pending and keeps its stock: the office decides what happens next.
   async markFailed(
