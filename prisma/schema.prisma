@@ -123,6 +123,7 @@ model Company {
   pettyCashBox          PettyCashBox?
   EventOrder EventOrder[]
   deliveryOrders DeliveryOrder[]
+  deliveryRoutes DeliveryRoute[]
   productionBatches ProductionBatch[]
   qualityChecks     QualityCheck[]
   jarEntries            JarEntry[]
@@ -160,6 +161,7 @@ model User {
   EventOrderPayment EventOrderPayment[] @relation("EventPaymentCreatedBy")
   deliveryOrdersCreated  DeliveryOrder[] @relation("DeliveryOrderCreatedBy")
   deliveryOrdersAssigned DeliveryOrder[] @relation("DeliveryOrderAssignee")
+  deliveryRoutes         DeliveryRoute[]
   productionBatches ProductionBatch[]
   qualityChecks     QualityCheck[]
   jarEntriesDriven       JarEntry[]          @relation("JarEntryDriver")
@@ -229,6 +231,7 @@ model Customer {
   updatedAt DateTime @updatedAt
   EventOrder     EventOrder[]
   deliveryOrders DeliveryOrder[]
+  routeStops     DeliveryRouteStop[]
   jarEntries     JarEntry[]
 
   mobileCollections MobileCollection[]
@@ -1118,6 +1121,12 @@ model DeliveryOrder {
   assignedToId String?
   assignedTo   User?   @relation("DeliveryOrderAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
 
+  // false = follows the customer's usual route. true = `routeId` was picked for this order
+  // (null = no route).
+  routePicked Boolean        @default(false)
+  routeId     String?
+  route       DeliveryRoute? @relation(fields: [routeId], references: [id], onDelete: SetNull)
+
   deliveryDate DateTime @db.Date // India calendar day
   slotFrom     String? // "09:00" (null = any time)
   slotTo       String? // "11:00"
@@ -1162,7 +1171,43 @@ model DeliveryOrder {
   @@index([companyId, status, deliveryDate])
   @@index([assignedToId, deliveryDate])
   @@index([customerId])
+  @@index([routeId])
   @@map("delivery_orders")
+}
+
+// Customers visited in one trip, usually by the same delivery boy.
+model DeliveryRoute {
+  id   String @id @default(cuid())
+  name String
+
+  assignedToId String?
+  assignedTo   User?   @relation(fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  stops  DeliveryRouteStop[]
+  orders DeliveryOrder[] // only orders where this route was picked by hand
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, name])
+  @@map("delivery_routes")
+}
+
+model DeliveryRouteStop {
+  routeId String
+  route   DeliveryRoute @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  position Int // delivery order, lowest first
+
+  @@id([routeId, customerId])
+  @@index([customerId])
+  @@map("delivery_route_stops")
 }
 
 model DeliveryOrderItem {

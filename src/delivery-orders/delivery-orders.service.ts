@@ -32,6 +32,12 @@ import {
 } from './dto/deliver-order.dto';
 import { QueryDeliveryOrdersDto } from './dto/query-delivery-orders.dto';
 import {
+  onRoute,
+  orderRoutes,
+  routeSelect,
+  usualRoutesSelect,
+} from '../delivery-routes/order-routes';
+import {
   dateToDay,
   dayToDate,
   nowTimeIST,
@@ -49,8 +55,16 @@ const BOOKABLE = [ProductStatus.ACTIVE, ProductStatus.OUT_OF_STOCK];
 // One shape for every read, so list / detail / mutations all return the same view.
 const orderInclude = {
   customer: {
-    select: { id: true, name: true, phone: true, city: true, landmark: true },
+    select: {
+      id: true,
+      name: true,
+      phone: true,
+      city: true,
+      landmark: true,
+      routeStops: usualRoutesSelect,
+    },
   },
+  route: { select: routeSelect },
   assignedTo: { select: { id: true, firstName: true, lastName: true } },
   items: true,
   invoice: {
@@ -85,7 +99,7 @@ const formatOrderNo = (seq: number) => `ORD-${String(seq).padStart(4, '0')}`;
 const isDeliveryBoy = (u: Pick<JwtPayload, 'role'>) =>
   u.role === Role.DELIVERY_BOY;
 /** A new plan (day, slot or delivery boy) starts clean. */
-const NO_FAILED_ATTEMPT = {
+export const NO_FAILED_ATTEMPT = {
   failedReason: null,
   failedAt: null,
   failedById: null,
@@ -123,6 +137,7 @@ export function toOrderView(o: OrderRow, now = new Date()) {
     assignedTo: o.assignedTo
       ? { id: o.assignedTo.id, name: fullName(o.assignedTo) }
       : null,
+    routes: orderRoutes(o),
     deliveryDate: day,
     slot: slotText(o.slotFrom, o.slotTo),
     slotFrom: o.slotFrom,
@@ -203,6 +218,12 @@ export class DeliveryOrdersService {
               createdById: userId,
               customerId: dto.customerId,
               assignedToId: dto.assignedToId ?? null,
+              ...(await this.routeChoice(
+                tx,
+                dto.routeId,
+                dto.customerId,
+                companyId,
+              )),
               deliveryDate: dayToDate(dto.deliveryDate),
               slotFrom: dto.slotFrom ?? null,
               slotTo: dto.slotTo ?? null,
@@ -420,6 +441,14 @@ export class DeliveryOrdersService {
       if (customerChanged) {
         await this.assertCustomer(tx, customerId, companyId);
         data.customerId = customerId;
+      }
+
+      // A new customer brings their own usual route, unless one was picked
+      if (dto.routeId !== undefined || customerChanged) {
+        Object.assign(
+          data,
+          await this.routeChoice(tx, dto.routeId, customerId, companyId),
+        );
       }
 
       if (
@@ -746,6 +775,8 @@ export class DeliveryOrdersService {
     else if (q.unassigned) and.push({ assignedToId: null });
     else if (q.assignedToId) and.push({ assignedToId: q.assignedToId });
 
+    if (q.routeId) and.push(onRoute(q.routeId));
+
     if (q.dateFrom || q.dateTo) {
       and.push({
         deliveryDate: {
@@ -905,7 +936,7 @@ export class DeliveryOrdersService {
   async priceLines(
     db: Db,
     companyId: string,
-    customerId: string,
+    customerId: string | null, // null = walk-in, usual prices
     items: DeliveryOrderItemDto[],
   ): Promise<PricedLine[]> {
     const ids = items.map((i) => i.productId);
@@ -928,7 +959,9 @@ export class DeliveryOrdersService {
       );
     }
 
-    const rates = await customerRates(db, companyId, customerId, ids);
+    const rates = customerId
+      ? await customerRates(db, companyId, customerId, ids)
+      : new Map<string, number>();
     const byId = new Map(products.map((p) => [p.id, p]));
 
     return items.map((i) => {
@@ -963,6 +996,33 @@ export class DeliveryOrdersService {
     }
   }
 
+  /** Saves a route only when it differs from the usual one, so other orders follow the customer. */
+  private async routeChoice(
+    db: Db,
+    routeId: string | null | undefined,
+    customerId: string,
+    companyId: string,
+  ) {
+    const usual = { routeId: null, routePicked: false };
+    if (routeId === undefined) return usual;
+
+    const stop = await db.deliveryRouteStop.findFirst({
+      where: { customerId },
+      orderBy: usualRoutesSelect.orderBy,
+      select: { routeId: true },
+    });
+    if ((routeId || null) === (stop?.routeId ?? null)) return usual;
+    if (
+      routeId &&
+      !(await db.deliveryRoute.findFirst({ where: { id: routeId, companyId } }))
+    ) {
+      throw new BadRequestException(
+        'This route no longer exists. Pick another.',
+      );
+    }
+    return { routeId: routeId || null, routePicked: true };
+  }
+
   private deliveryBoyWhere(companyId: string): Prisma.UserWhereInput {
     return {
       role: Role.DELIVERY_BOY,
@@ -971,7 +1031,7 @@ export class DeliveryOrdersService {
     };
   }
 
-  private async assertDeliveryBoy(db: Db, userId: string, companyId: string) {
+  async assertDeliveryBoy(db: Db, userId: string, companyId: string) {
     const boy = await db.user.findFirst({
       where: { id: userId, ...this.deliveryBoyWhere(companyId) },
       select: { id: true },

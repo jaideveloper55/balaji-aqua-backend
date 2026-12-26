@@ -3,7 +3,7 @@ import { PrismaClient, Role } from '@prisma/client';
 import { BillingService } from '../src/billing/billing.service';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
 import { DeliveryOrdersService } from '../src/delivery-orders/delivery-orders.service';
-import { todayIST } from '../src/delivery-orders/delivery-time';
+import { endOfDayIST, todayIST } from '../src/delivery-orders/delivery-time';
 import { MobileBillsService } from '../src/mobile/mobile-bills.service';
 import { MobileCollectionsService } from '../src/mobile/mobile-collections.service';
 import { MobileDevicesService } from '../src/mobile/mobile-devices.service';
@@ -212,6 +212,80 @@ const url = process.env.TEST_DATABASE_URL;
     expect(await state()).toEqual(before);
   });
 
+  describe('walk-in', () => {
+    // 3 cans at the usual price of 35
+    const walkIn = (over: Partial<CreateMobileBillDto> = {}) =>
+      bill({
+        customerId: undefined,
+        walkIn: { name: 'Ravi', phone: '9876543210' },
+        expectedTotal: 105,
+        payment: { cash: 105, upi: 0 },
+        ...over,
+      });
+
+    it('saves a paid invoice without touching any customer account', async () => {
+      const receipt = await save(walkIn({ payment: { cash: 60, upi: 45 } }));
+      expect(receipt).toMatchObject({
+        customerId: null,
+        customerName: 'Ravi',
+        customerPhone: '9876543210',
+        subtotal: 105,
+        received: 105,
+        balanceAfter: 0,
+        jars: { given: 0, returned: 0 },
+      });
+      const invoice = await db.invoice.findUniqueOrThrow({
+        where: { id: receipt.id },
+        include: { payments: true },
+      });
+      expect(invoice).toMatchObject({
+        invoiceType: 'WALK_IN',
+        walkInName: 'Ravi',
+        customerId: null,
+        status: 'PAID',
+        balanceDue: 0,
+      });
+      expect(invoice.payments.map((p) => [p.paymentMode, p.amount])).toEqual(
+        expect.arrayContaining([
+          ['CASH', 60],
+          ['UPI', 45],
+        ]),
+      );
+      expect(await state()).toMatchObject({ due: 0, jars: 2, can: 97 });
+      expect((await bills.findToday(co, boy)).map((b) => b.id)).toEqual([
+        receipt.id,
+      ]);
+    });
+
+    it('saves once when sent again, even at the same moment', async () => {
+      const dto = walkIn();
+      const sent = await Promise.all([save(dto), save(dto), save(dto)]);
+      expect(new Set(sent.map((r) => r.id)).size).toBe(1);
+      expect(await state()).toMatchObject({ can: 97, invoices: 1, payments: 1 });
+    });
+
+    it('changes nothing when refused', async () => {
+      const before = await state();
+      for (const over of [
+        { payment: { cash: 100, upi: 0 } }, // not fully paid
+        { payment: { cash: 0, upi: 0 } }, // credit
+        { payment: { cash: 105, upi: 5 } }, // too much
+        { walkIn: undefined }, // nobody
+        { customerId }, // both
+        { orderId: randomUUID() },
+        { expectedTotal: 90, payment: { cash: 90, upi: 0 } }, // a customer's special price
+        {
+          items: [{ productId: can, qty: 101 }],
+          expectedTotal: 3535,
+          payment: { cash: 3535, upi: 0 },
+        }, // not enough stock
+      ]) {
+        await expect(save(walkIn(over))).rejects.toThrow();
+      }
+      expect(await state()).toEqual(before);
+    });
+  });
+
   it('delivers an order at its booked price, once, by its own delivery boy', async () => {
     const order = await orders.create(
       {
@@ -373,6 +447,51 @@ const url = process.env.TEST_DATABASE_URL;
       await expect(
         save(bill({ payment: { cash: 60, upi: 60 } })),
       ).rejects.toMatchObject({ status: 400 });
+      expect(await state()).toEqual(before);
+    });
+  });
+
+  describe('due date', () => {
+    const inDays = (n: number) =>
+      todayIST(new Date(Date.now() + n * 86_400_000));
+    const savedDue = async (id: string) =>
+      (await db.invoice.findUniqueOrThrow({ where: { id } })).dueDate;
+
+    it('keeps the day for the part on credit, to the end of that day in India', async () => {
+      const dueDate = inDays(30);
+      const receipt = await save(
+        bill({ payment: { cash: 40, upi: 20 }, dueDate }),
+      );
+      expect(receipt).toMatchObject({ balanceAfter: 30, dueDate });
+      expect(await savedDue(receipt.id)).toEqual(endOfDayIST(dueDate));
+    });
+
+    it('is not overdue on the due day itself', async () => {
+      await save(bill({ dueDate: inDays(0) }));
+      const overdue = await billing.findAllInvoices(
+        { status: 'OVERDUE' } as never,
+        co,
+      );
+      expect(JSON.stringify(overdue)).not.toContain('INV-');
+    });
+
+    it('is left out of a paid bill, and is optional', async () => {
+      const paid = await save(
+        bill({ payment: { cash: 90, upi: 0 }, dueDate: inDays(7) }),
+      );
+      expect(paid.dueDate).toBeNull();
+      expect(await savedDue(paid.id)).toBeNull();
+      expect((await save(bill())).dueDate).toBeNull();
+    });
+
+    it('refuses a past or far day and changes nothing', async () => {
+      const before = await state();
+      await expect(save(bill({ dueDate: inDays(-1) }))).rejects.toThrow(
+        'passed',
+      );
+      await expect(save(bill({ dueDate: inDays(400) }))).rejects.toThrow(
+        'within a year',
+      );
       expect(await state()).toEqual(before);
     });
   });

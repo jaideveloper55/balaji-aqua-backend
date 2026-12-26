@@ -1,16 +1,20 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsInt,
+  IsISO8601,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -28,6 +32,23 @@ export class MobileBillItemDto {
   qty!: number;
 }
 
+const trim = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim() : value;
+
+export class WalkInDto {
+  @ApiProperty()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty({ message: 'Enter the customer name' })
+  @MaxLength(80)
+  name!: string;
+
+  @ApiPropertyOptional({ example: '9876543210' })
+  @IsOptional()
+  @Matches(/^\d{10}$/, { message: 'The phone number must have 10 digits' })
+  phone?: string;
+}
+
 export class CreateMobileBillDto {
   @ApiProperty({
     description: 'Made by the phone, once per bill. Repeats return that bill.',
@@ -35,9 +56,19 @@ export class CreateMobileBillDto {
   @IsUUID()
   clientRequestId!: string;
 
-  @ApiProperty()
+  @ApiPropertyOptional({ description: 'Leave out for a walk-in bill' })
+  @IsOptional()
   @IsString()
-  customerId!: string;
+  customerId?: string;
+
+  @ApiPropertyOptional({
+    type: WalkInDto,
+    description: 'A customer without an account. The bill must be fully paid.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => WalkInDto)
+  walkIn?: WalkInDto;
 
   @ApiPropertyOptional({
     description: 'The delivery order this bill completes',
@@ -81,4 +112,13 @@ export class CreateMobileBillDto {
   @ValidateNested()
   @Type(() => MobilePaymentDto)
   payment!: MobilePaymentDto;
+
+  @ApiPropertyOptional({
+    example: '2027-01-25',
+    description: 'Day the credit must be paid by. Ignored on a fully paid bill.',
+  })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Choose a valid due date' })
+  @IsISO8601({ strict: true }, { message: 'Choose a valid due date' })
+  dueDate?: string;
 }
