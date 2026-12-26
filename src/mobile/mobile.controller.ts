@@ -72,6 +72,12 @@ export class MobileController {
     return this.service.getCustomerProducts(id, companyId);
   }
 
+  @Get('products')
+  @ApiOperation({ summary: 'Products at the usual prices, for walk-in bills' })
+  walkInProducts(@CurrentCompany() companyId: string) {
+    return this.service.getProducts(companyId);
+  }
+
   @Get('today')
   @ApiOperation({
     summary:

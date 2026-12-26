@@ -59,6 +59,14 @@ export class CreateDeliveryOrderDto {
   @IsString()
   assignedToId?: string;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    description: "Omit for the customer's usual route; null for no route",
+  })
+  @IsOptional()
+  @IsString()
+  routeId?: string | null;
+
   @ApiPropertyOptional({ example: 'Ring the bell twice' })
   @IsOptional()
   @IsString()

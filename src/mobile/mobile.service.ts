@@ -32,6 +32,28 @@ const toCustomerView = (c: CustomerRow) => ({
   jarsHeld: c.jarsHeld,
 });
 
+const productSelect = {
+  id: true,
+  name: true,
+  unit: true,
+  basePrice: true,
+  stock: true,
+  reserved: true,
+  isJar: true,
+} satisfies Prisma.ProductSelect;
+
+type ProductRow = Prisma.ProductGetPayload<{ select: typeof productSelect }>;
+
+const toProductView = (p: ProductRow, rate?: number) => ({
+  id: p.id,
+  name: p.name,
+  unit: p.unit,
+  price: p.basePrice,
+  unitPrice: rate ?? p.basePrice,
+  stock: Math.max(0, p.stock - p.reserved), // units held for orders can't be sold
+  isJar: p.isJar,
+});
+
 const FILTERS: Record<CustomerFilter, Prisma.CustomerWhereInput> = {
   all: {},
   // Half a paisa: sums of decimals can leave 0.0000001 on a fully paid account
@@ -83,29 +105,19 @@ export class MobileService {
     };
   }
 
+  /** Everything that can be sold, at the usual prices (walk-in bills). */
+  async getProducts(companyId: string) {
+    const products = await this.sellable(companyId);
+    return { products: products.map((p) => toProductView(p)) };
+  }
+
   async getCustomerProducts(customerId: string, companyId: string) {
     const [customer, products] = await Promise.all([
       this.prisma.customer.findFirst({
         where: { id: customerId, companyId },
         select: { ...customerSelect, status: true },
       }),
-      this.prisma.product.findMany({
-        where: {
-          companyId,
-          isSellable: true,
-          status: { in: [ProductStatus.ACTIVE, ProductStatus.OUT_OF_STOCK] },
-        },
-        select: {
-          id: true,
-          name: true,
-          unit: true,
-          basePrice: true,
-          stock: true,
-          reserved: true,
-          isJar: true,
-        },
-        orderBy: [{ name: 'asc' }, { id: 'asc' }],
-      }),
+      this.sellable(companyId),
     ]);
     if (!customer) throw new NotFoundException('Customer not found');
     if (customer.status === CustomerStatus.INACTIVE) {
@@ -121,16 +133,20 @@ export class MobileService {
 
     return {
       customer: toCustomerView(customer),
-      products: products.map((p) => ({
-        id: p.id,
-        name: p.name,
-        unit: p.unit,
-        price: p.basePrice,
-        unitPrice: rates.get(p.id) ?? p.basePrice,
-        stock: Math.max(0, p.stock - p.reserved), // units held for orders can't be sold
-        isJar: p.isJar,
-      })),
+      products: products.map((p) => toProductView(p, rates.get(p.id))),
     };
+  }
+
+  private sellable(companyId: string): Promise<ProductRow[]> {
+    return this.prisma.product.findMany({
+      where: {
+        companyId,
+        isSellable: true,
+        status: { in: [ProductStatus.ACTIVE, ProductStatus.OUT_OF_STOCK] },
+      },
+      select: productSelect,
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
+    });
   }
 
   private searchWhere(text?: string): Prisma.CustomerWhereInput {

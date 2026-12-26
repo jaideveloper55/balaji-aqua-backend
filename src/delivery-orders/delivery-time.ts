@@ -18,6 +18,10 @@ export const nowTimeIST = (now = new Date()): string =>
 export const dayToDate = (day: string): Date =>
   new Date(`${day}T00:00:00.000Z`);
 
+/** Last moment of that day in India: something due that day is late only after it. */
+export const endOfDayIST = (day: string): Date =>
+  new Date(`${day}T23:59:59.999+05:30`);
+
 /** @db.Date value -> "YYYY-MM-DD". */
 export const dateToDay = (d: Date): string => d.toISOString().slice(0, 10);
 

@@ -43,6 +43,11 @@ export class QueryDeliveryOrdersDto {
   @IsString()
   assignedToId?: string;
 
+  @ApiPropertyOptional({ description: 'Only orders on this route' })
+  @IsOptional()
+  @IsString()
+  routeId?: string;
+
   @ApiPropertyOptional({ description: 'Only orders with no delivery boy' })
   @IsOptional()
   @Transform(toBool)
