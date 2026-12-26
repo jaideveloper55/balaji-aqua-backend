@@ -1113,6 +1113,9 @@ model DeliveryOrder {
   seq     Int // per-company running number, source of orderNo
   orderNo String // "ORD-0012"
 
+  // Made by the app; the same id again returns the same order. null = booked on the web
+  clientRequestId String?
+
   status DeliveryOrderStatus @default(PENDING)
 
   customerId String
@@ -1167,6 +1170,7 @@ model DeliveryOrder {
 
   @@unique([companyId, seq])
   @@unique([companyId, orderNo])
+  @@unique([companyId, clientRequestId])
   @@index([companyId, deliveryDate])
   @@index([companyId, status, deliveryDate])
   @@index([assignedToId, deliveryDate])

@@ -17,6 +17,8 @@ export interface CustomerClosingRow {
   oldBalance: number;
   newBalance: number;
   adjustments: number;
+  // Delivery orders billed or paid for in this period
+  deliveryOrderNos: string[];
 }
 
 const round = (value: number) => Number(value.toFixed(2));
@@ -26,6 +28,7 @@ const invoiceSelect = {
   walkInName: true,
   invoiceDate: true,
   totalAmount: true,
+  deliveryOrder: { select: { orderNo: true } },
   payments: {
     where: { paymentMode: { not: PaymentMode.CREDIT } },
     select: { amount: true, paymentDate: true },
@@ -177,8 +180,13 @@ export async function getDayClosingCustomers(
         oldBalance: round(oldBalance),
         newBalance: round(newBalance),
         adjustments: 0,
+        deliveryOrderNos: [],
       };
       rows.set(key, row);
+    }
+    const orderNo = invoice?.deliveryOrder?.orderNo;
+    if (orderNo && !row.deliveryOrderNos.includes(orderNo)) {
+      row.deliveryOrderNos.push(orderNo);
     }
     return row;
   };

@@ -205,8 +205,8 @@ export class InvoiceFilterDto {
 
   @ApiPropertyOptional({
     description:
-      'Filter by status. OVERDUE is derived (balance > 0 + dueDate passed), not a stored value.',
-    enum: ['DRAFT', 'CONFIRMED', 'PAID', 'PARTIAL', 'CANCELLED', 'OVERDUE'],
+      'Filter by status. OVERDUE (balance > 0 + dueDate passed) and UNPAID (balance > 0) are derived, not stored values.',
+    enum: ['DRAFT', 'CONFIRMED', 'PAID', 'PARTIAL', 'CANCELLED', 'OVERDUE', 'UNPAID'],
   })
   @IsOptional()
   @IsString()
@@ -232,6 +232,14 @@ export class InvoiceFilterDto {
   @IsOptional()
   @IsString()
   dateTo?: string;
+
+  @ApiPropertyOptional({
+    description: 'Where the bill came from: delivery management or elsewhere',
+    enum: ['DELIVERY', 'COUNTER'],
+  })
+  @IsOptional()
+  @IsIn(['DELIVERY', 'COUNTER'])
+  source?: 'DELIVERY' | 'COUNTER';
 
   @ApiPropertyOptional({
     description: 'Search by invoice number or customer name',
@@ -277,6 +285,14 @@ export class PaymentFilterDto {
   dateTo?: string;
 
   @ApiPropertyOptional({
+    description: 'Where the bill came from: delivery management or elsewhere',
+    enum: ['DELIVERY', 'COUNTER'],
+  })
+  @IsOptional()
+  @IsIn(['DELIVERY', 'COUNTER'])
+  source?: 'DELIVERY' | 'COUNTER';
+
+  @ApiPropertyOptional({
     description: 'Search by payment number, invoice number, or customer name',
   })
   @IsOptional()
@@ -285,6 +301,14 @@ export class PaymentFilterDto {
 }
 
 export class OutstandingFilterDto {
+  @ApiPropertyOptional({
+    description: 'Where the bill came from: delivery management or elsewhere',
+    enum: ['DELIVERY', 'COUNTER'],
+  })
+  @IsOptional()
+  @IsIn(['DELIVERY', 'COUNTER'])
+  source?: 'DELIVERY' | 'COUNTER';
+
   @ApiPropertyOptional({
     description: 'Risk filter: HIGH (>15d), MEDIUM (7-15d), RECENT (<7d)',
   })
@@ -325,6 +349,14 @@ export class OutstandingFilterDto {
 }
 
 export class DailySummaryFilterDto {
+  @ApiPropertyOptional({
+    description: 'Where the bill came from: delivery management or elsewhere',
+    enum: ['DELIVERY', 'COUNTER'],
+  })
+  @IsOptional()
+  @IsIn(['DELIVERY', 'COUNTER'])
+  source?: 'DELIVERY' | 'COUNTER';
+
   @ApiPropertyOptional({
     description:
       'Single date (YYYY-MM-DD). Used when dateFrom/dateTo are not provided. Defaults to today.',

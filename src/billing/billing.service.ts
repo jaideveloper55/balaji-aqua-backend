@@ -78,6 +78,8 @@ interface LineItemInput {
   discount?: number;
 }
 
+export type InvoiceSeries = 'INV' | 'DEL';
+
 @Injectable()
 export class BillingService {
   private readonly logger = new Logger(BillingService.name);
@@ -92,9 +94,10 @@ export class BillingService {
     client: Prisma.TransactionClient | PrismaService,
     companyId: string,
     invoiceDate = new Date(),
+    series: InvoiceSeries = 'INV',
   ): Promise<string> {
     const dateStr = invoiceDate.toISOString().slice(0, 10).replace(/-/g, '');
-    const prefix = `INV-${dateStr}-`;
+    const prefix = `${series}-${dateStr}-`;
 
     const last = await client.invoice.findFirst({
       where: { companyId, invoiceNumber: { startsWith: prefix } },
@@ -274,6 +277,8 @@ export class BillingService {
     companyId: string,
     userId: string,
     externalTx?: Prisma.TransactionClient,
+    // Set by the server only: delivery bills get their own DEL- numbers
+    series: InvoiceSeries = 'INV',
   ) {
     const invoiceDate = resolveInvoiceDate(dto.invoiceDate);
     const client = externalTx ?? this.prisma;
@@ -321,6 +326,7 @@ export class BillingService {
         tx,
         companyId,
         invoiceDate,
+        series,
       );
 
       for (const item of processedItems) {
@@ -507,12 +513,21 @@ export class BillingService {
         { dueDate: { lt: now } },
         { status: { in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL] } },
       ];
+    } else if (filters.status === 'UNPAID') {
+      where.balanceDue = { gt: 0 };
+      where.status = { in: [InvoiceStatus.CONFIRMED, InvoiceStatus.PARTIAL] };
     } else if (filters.status) {
       where.status = filters.status as InvoiceStatus;
     }
 
     if (filters.customerId) {
       where.customerId = filters.customerId;
+    }
+
+    if (filters.source === 'DELIVERY') {
+      where.deliveryOrder = { isNot: null };
+    } else if (filters.source === 'COUNTER') {
+      where.deliveryOrder = { is: null };
     }
 
     if (filters.dateFrom || filters.dateTo) {
@@ -547,6 +562,7 @@ export class BillingService {
     if (filters.customerId) statsWhere.customerId = filters.customerId;
     if (where.invoiceDate) statsWhere.invoiceDate = where.invoiceDate;
     if (where.OR) statsWhere.OR = where.OR;
+    if (where.deliveryOrder) statsWhere.deliveryOrder = where.deliveryOrder;
 
     const [
       total,
@@ -568,6 +584,7 @@ export class BillingService {
         include: {
           customer: { select: invoiceCustomerSelect },
           eventOrder: { select: { eventNumber: true, eventName: true } },
+          deliveryOrder: { select: { orderNo: true } },
           items: {
             include: { product: { select: { name: true, sku: true } } },
           },
@@ -1556,6 +1573,14 @@ export class BillingService {
     if (filters.paymentMode) where.paymentMode = filters.paymentMode as any;
     if (filters.customerId) where.customerId = filters.customerId;
 
+    // A payment's source is that of the bill it was made against.
+    // COUNTER is everything else, including payments with no bill.
+    const fromDelivery: Prisma.PaymentWhereInput = {
+      invoice: { is: { deliveryOrder: { isNot: null } } },
+    };
+    if (filters.source === 'DELIVERY') where.AND = [fromDelivery];
+    else if (filters.source === 'COUNTER') where.NOT = fromDelivery;
+
     if (filters.dateFrom || filters.dateTo) {
       const { start, end } = resolveBillingDateRange(filters);
       where.paymentDate = { gte: start, lte: end };
@@ -1591,6 +1616,7 @@ export class BillingService {
               totalAmount: true,
               paidAmount: true,
               eventOrderId: true,
+              deliveryOrder: { select: { orderNo: true } },
               _count: { select: { payments: true } },
             },
           },
@@ -1726,6 +1752,10 @@ export class BillingService {
       status: 'ACTIVE',
     };
 
+    // With a source, amounts are worked out per customer, so search and
+    // totals are applied after that
+    const { source } = filters;
+
     if (filters.search?.trim()) {
       const q = filters.search.trim();
       where.OR = [
@@ -1736,6 +1766,7 @@ export class BillingService {
     }
 
     const isInMemorySort =
+      !!source ||
       sortBy === 'risk' ||
       sortBy === 'days' ||
       sortBy === 'lastPaid' ||
@@ -1769,6 +1800,7 @@ export class BillingService {
           invoiceDate: true,
           invoiceNumber: true,
           balanceDue: true,
+          deliveryOrder: { select: { orderNo: true } },
         },
       },
     } satisfies Prisma.CustomerSelect;
@@ -1791,9 +1823,27 @@ export class BillingService {
     ]);
 
     //  Enrich with derived fields
-    const enriched = customers.map((c) => {
-      const oldestInvoice = c.invoices[0];
-      const newestInvoice = c.invoices[c.invoices.length - 1];
+    const enriched = customers.flatMap((c) => {
+      // Delivery = unpaid delivery bills. Counter = the rest of the balance.
+      const deliveryDue = c.invoices.reduce(
+        (sum, i) => sum + (i.deliveryOrder ? i.balanceDue : 0),
+        0,
+      );
+      const amount =
+        source === 'DELIVERY'
+          ? deliveryDue
+          : source === 'COUNTER'
+            ? c.outstandingBalance - deliveryDue
+            : c.outstandingBalance;
+      if (source && amount < 0.01) return [];
+
+      const invoices = source
+        ? c.invoices.filter(
+            (i) => !!i.deliveryOrder === (source === 'DELIVERY'),
+          )
+        : c.invoices;
+      const oldestInvoice = invoices[0];
+      const newestInvoice = invoices[invoices.length - 1];
       const lastPayment = c.ledger[0];
 
       const overdueDays = oldestInvoice
@@ -1812,9 +1862,15 @@ export class BillingService {
         customerCode: c.customerCode,
         phone: c.phone,
         type: c.type,
-        outstandingBalance: c.outstandingBalance,
+        outstandingBalance: Number(amount.toFixed(2)),
+        // Everything the customer owes, whatever the filter
+        accountBalance: c.outstandingBalance,
         overdueDays,
         risk,
+        // Orders behind the unpaid delivery bills
+        deliveryOrderNos: invoices.flatMap(
+          (i) => i.deliveryOrder?.orderNo ?? [],
+        ),
         lastPaid: lastPayment?.entryDate ?? null,
         newestInvoiceDate: newestInvoice?.invoiceDate ?? null,
         oldestUnpaidInvoice: oldestInvoice
@@ -1829,6 +1885,12 @@ export class BillingService {
     let filtered = filters.risk
       ? enriched.filter((c) => c.risk === filters.risk)
       : enriched;
+
+    if (source && sortBy === 'amount') {
+      filtered = filtered.sort(
+        (a, b) => b.outstandingBalance - a.outstandingBalance,
+      );
+    }
 
     if (sortBy === 'risk') {
       filtered = filtered.sort(
@@ -1878,16 +1940,24 @@ export class BillingService {
     return {
       data: paginated,
       summary: {
-        totalOutstanding: summary._sum.outstandingBalance ?? 0,
-        customersWithDues: summary._count,
+        totalOutstanding: source
+          ? Number(
+              enriched
+                .reduce((sum, c) => sum + c.outstandingBalance, 0)
+                .toFixed(2),
+            )
+          : (summary._sum.outstandingBalance ?? 0),
+        customersWithDues: source ? enriched.length : summary._count,
         highRiskCount,
         avgOverdueDays: avgOverdue,
       },
       meta: {
-        total: filters.risk ? filtered.length : total,
+        total: filters.risk || source ? filtered.length : total,
         page,
         limit,
-        totalPages: Math.ceil((filters.risk ? filtered.length : total) / limit),
+        totalPages: Math.ceil(
+          (filters.risk || source ? filtered.length : total) / limit,
+        ),
       },
     };
   }
@@ -1904,8 +1974,21 @@ export class BillingService {
     const dateWhere = hasDates ? { gte: start, lte: end } : undefined;
 
     // Spread helpers so we apply the date filter only when we have one.
-    const invoiceDateFilter = dateWhere ? { invoiceDate: dateWhere } : {};
-    const paymentDateFilter = dateWhere ? { paymentDate: dateWhere } : {};
+    const invoiceDateFilter: Prisma.InvoiceWhereInput = {
+      ...(dateWhere && { invoiceDate: dateWhere }),
+      ...(filters.source && {
+        deliveryOrder:
+          filters.source === 'DELIVERY' ? { isNot: null } : { is: null },
+      }),
+    };
+    const fromDelivery: Prisma.PaymentWhereInput = {
+      invoice: { is: { deliveryOrder: { isNot: null } } },
+    };
+    const paymentDateFilter: Prisma.PaymentWhereInput = {
+      ...(dateWhere && { paymentDate: dateWhere }),
+      ...(filters.source === 'DELIVERY' && { AND: [fromDelivery] }),
+      ...(filters.source === 'COUNTER' && { NOT: fromDelivery }),
+    };
     const customerDateFilter = dateWhere ? { createdAt: dateWhere } : {};
 
     const [invoiceStats, paymentStats, newCustomers, topProducts, creditStats] =

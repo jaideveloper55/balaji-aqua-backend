@@ -1,10 +1,10 @@
-import { ApiPropertyOptional, PartialType } from '@nestjs/swagger';
+import { ApiPropertyOptional, OmitType, PartialType } from '@nestjs/swagger';
 import { IsOptional, IsString } from 'class-validator';
 import { CreateDeliveryOrderDto } from './create-delivery-order.dto';
 
 // Every field optional. Send `null` for slotFrom/slotTo/assignedToId/note to clear them.
 export class UpdateDeliveryOrderDto extends PartialType(
-  CreateDeliveryOrderDto,
+  OmitType(CreateDeliveryOrderDto, ['clientRequestId'] as const),
 ) {}
 
 export class AssignDeliveryOrderDto {

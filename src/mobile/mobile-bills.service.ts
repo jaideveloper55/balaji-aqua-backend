@@ -247,6 +247,7 @@ export class MobileBillsService {
       companyId,
       user.sub,
       tx,
+      order ? 'DEL' : 'INV',
     );
 
     // This bill first; anything more pays the oldest dues

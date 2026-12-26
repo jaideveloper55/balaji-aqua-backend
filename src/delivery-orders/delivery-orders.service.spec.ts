@@ -31,6 +31,8 @@ const orderRow = (over: Record<string, unknown> = {}) => ({
   route: null,
   assignedToId: 'u1',
   assignedTo: { id: 'u1', firstName: 'Ravi', lastName: 'Kumar' },
+  clientRequestId: null,
+  createdBy: { id: 'staff', firstName: 'Meena', lastName: 'S' },
   deliveryDate: new Date(`${TODAY}T00:00:00.000Z`),
   slotFrom: null,
   slotTo: null,
@@ -139,6 +141,7 @@ describe('DeliveryOrdersService.deliver', () => {
       'co',
       'staff',
       tx, // same tx => stock, ledger and order status commit or roll back together
+      'DEL',
     );
     expect(tx.deliveryOrder.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -288,6 +291,29 @@ describe('DeliveryOrdersService.create', () => {
     expect(tx.deliveryOrder.create).toHaveBeenCalledTimes(2);
   });
 
+  it('returns the first order when the app sends it again', async () => {
+    const { service, prisma, tx } = setup();
+    const findUnique = jest
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(orderRow({ createdById: 'staff' }));
+    (prisma.deliveryOrder as any).findUnique = findUnique;
+    const sent = { ...dto, clientRequestId: 'r1' };
+
+    await service.create(sent, 'co', 'staff');
+    const again = await service.create(sent, 'co', 'staff');
+
+    expect(again.orderNo).toBe('ORD-0012');
+    expect(tx.deliveryOrder.create).toHaveBeenCalledTimes(1);
+    expect(tx.deliveryOrder.create.mock.calls[0][0].data.clientRequestId).toBe(
+      'r1',
+    );
+    // Someone else's id never shows their order
+    await expect(service.create(sent, 'co', 'other')).rejects.toThrow(
+      ConflictException,
+    );
+  });
+
   it('rejects past dates, half slots and duplicate products', async () => {
     const { service } = setup();
     await expect(
@@ -435,6 +461,14 @@ describe('toOrderView', () => {
     expect(v.estimatedTotal).toBe(520);
     expect(v.customer.area).toBe('Lake View');
     expect(v.assignedTo).toEqual({ id: 'u1', name: 'Ravi Kumar' });
+  });
+
+  it('says who took the order and where', () => {
+    const web = toOrderView(orderRow() as any);
+    expect(web.takenBy).toEqual({ id: 'staff', name: 'Meena S' });
+    expect(web.source).toBe('WEB');
+    const app = toOrderView(orderRow({ clientRequestId: 'r1' }) as any);
+    expect(app.source).toBe('APP');
   });
 });
 

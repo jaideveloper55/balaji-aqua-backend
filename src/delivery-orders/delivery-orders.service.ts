@@ -16,6 +16,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { PushService } from '../notifications/push.service';
+import { saveOnce } from '../mobile/mobile-shared';
 import type { CreateInvoiceDto } from '../billing/dto/billing.dto';
 import { customerRates } from '../customers/customer-rates';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -66,6 +67,7 @@ const orderInclude = {
   },
   route: { select: routeSelect },
   assignedTo: { select: { id: true, firstName: true, lastName: true } },
+  createdBy: { select: { id: true, firstName: true, lastName: true } },
   items: true,
   invoice: {
     select: {
@@ -104,8 +106,6 @@ export const NO_FAILED_ATTEMPT = {
   failedAt: null,
   failedById: null,
 };
-const isUniqueViolation = (e: unknown) =>
-  e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
 
 /** DB row -> the JSON the frontend's `Order` type expects. */
 export function toOrderView(o: OrderRow, now = new Date()) {
@@ -137,6 +137,9 @@ export function toOrderView(o: OrderRow, now = new Date()) {
     assignedTo: o.assignedTo
       ? { id: o.assignedTo.id, name: fullName(o.assignedTo) }
       : null,
+    // Who took the order, and where. Only the app sends a request id.
+    takenBy: { id: o.createdBy.id, name: fullName(o.createdBy) },
+    source: o.clientRequestId ? ('APP' as const) : ('WEB' as const),
     routes: orderRoutes(o),
     deliveryDate: day,
     slot: slotText(o.slotFrom, o.slotTo),
@@ -191,9 +194,11 @@ export class DeliveryOrdersService {
     this.assertSlot(dto.slotFrom ?? null, dto.slotTo ?? null);
     this.assertBookableDay(dto.deliveryDate);
 
-    // Two people saving at once can pick the same seq; the unique index catches it, so retry.
-    for (let attempt = 1; ; attempt++) {
-      try {
+    // A repeat from the app gets the first order back. Also retries when two people take the
+    // same order number.
+    return saveOnce(
+      () => this.findBooked(dto.clientRequestId, companyId, userId),
+      async () => {
         const saved = await this.prisma.$transaction(async (tx) => {
           await this.assertCustomer(tx, dto.customerId, companyId);
           if (dto.assignedToId) {
@@ -212,6 +217,7 @@ export class DeliveryOrdersService {
           const created = await tx.deliveryOrder.create({
             data: {
               seq,
+              clientRequestId: dto.clientRequestId ?? null,
               stockReserved: true,
               orderNo: formatOrderNo(seq),
               companyId,
@@ -236,11 +242,26 @@ export class DeliveryOrdersService {
         });
         this.alertDeliveryBoy(saved, null);
         return saved;
-      } catch (e) {
-        if (isUniqueViolation(e) && attempt < 3) continue;
-        throw e;
-      }
+      },
+    );
+  }
+
+  /** The order already saved under the app's id, if any. */
+  private async findBooked(
+    clientRequestId: string | undefined,
+    companyId: string,
+    userId: string,
+  ) {
+    if (!clientRequestId) return null; // booked on the web
+    const order = await this.prisma.deliveryOrder.findUnique({
+      where: { companyId_clientRequestId: { companyId, clientRequestId } },
+      include: orderInclude,
+    });
+    if (!order) return null;
+    if (order.createdById !== userId) {
+      throw new ConflictException('This order id is already used');
     }
+    return toOrderView(order);
   }
 
   // ─── LIST ────────────────────────────────────────────────────────────────
@@ -649,6 +670,7 @@ export class DeliveryOrdersService {
           companyId,
           user.sub,
           tx,
+          'DEL',
         );
 
         const updated = await this.markDelivered(

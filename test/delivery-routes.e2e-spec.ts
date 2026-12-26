@@ -388,4 +388,23 @@ const TODAY = todayIST();
     await p.staff.del(`/delivery-routes/${extra.id}`).expect(200);
     expect((await p.read(o.id)).routes).toMatchObject([{ name: 'Usual' }]);
   });
+
+  it('books an order once when the app sends it twice', async () => {
+    const p = await plant();
+    const clientRequestId = randomUUID();
+    const [x, y] = await Promise.all([
+      p.order(p.a, { clientRequestId }),
+      p.order(p.a, { clientRequestId }),
+    ]);
+    const again = await p.order(p.a, { clientRequestId });
+    expect([y.id, again.id]).toEqual([x.id, x.id]);
+    // Stock is held once too
+    const { reserved } = await db.product.findFirstOrThrow({
+      where: { companyId: p.companyId },
+    });
+    expect(reserved).toBe(1);
+    // Web orders send no id and never clash
+    const web = [await p.order(p.a), await p.order(p.a)];
+    expect(web[0].id).not.toBe(web[1].id);
+  });
 });

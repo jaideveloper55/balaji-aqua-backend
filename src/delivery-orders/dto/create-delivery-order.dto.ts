@@ -7,6 +7,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -31,6 +32,13 @@ export class DeliveryOrderItemDto {
 }
 
 export class CreateDeliveryOrderDto {
+  @ApiPropertyOptional({
+    description: 'Made by the app, once per order. Repeats return that order.',
+  })
+  @IsOptional()
+  @IsUUID()
+  clientRequestId?: string;
+
   @ApiProperty({ description: 'Registered customer ID' })
   @IsString()
   customerId!: string;
