@@ -131,6 +131,24 @@ are in `/api/docs`.
   `src/hr/hr.constants.ts`. Keep both in step with the frontend, and add the
   holidays of every new year.
 
+## Business report
+
+`GET /api/v1/reports/business?dateFrom=2026-12-01&dateTo=2026-12-31` returns
+everything on the Reports page: `kpis`, `trend`, `products`, `topCustomers`,
+`delivery`, `income`, `expense` and `gst`. Super Admin only; it needs the
+`X-Company-Id` header. Both dates are India business days, 400 days at most.
+
+- Each KPI has `current` and `prev`, the same number of days just before.
+- Revenue is before GST. Cancelled bills are left out.
+- Profit is revenue minus three costs: approved and paid expenses, petty cash
+  spent (`Petty cash`) and salaries (`Salary`). Do not enter petty cash or
+  salaries again under Expenses, or they count twice.
+- A salary counts on the day it was paid, with any advance it returned. Giving
+  the advance is not a cost. Enter provident fund payments under Expenses.
+- `FAILED` deliveries are still pending, but an attempt failed.
+- Old bills saved without items are in the revenue, but in no product.
+- `outstanding` is what the customer owes now, not at the end of the period.
+
 ## Customer dues in receipts and day closing
 
 `GET /api/v1/billing/day-closing?date=2026-11-24` returns the billing summary

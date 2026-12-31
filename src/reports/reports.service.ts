@@ -25,9 +25,10 @@ export class ReportsService {
    * Everything on the Reports page, from saved records:
    * - revenue is bills by bill date, cancelled ones left out, before GST
    *   (GST is the government's money, not income);
-   * - expenses are APPROVED and PAID ones, the full amount.
-   * Product, customer, income and GST figures all start from the same bills,
-   * so every panel adds up to the same revenue.
+   * - expenses are APPROVED and PAID ones in full, petty cash spent, and
+   *   salaries on the day they were paid.
+   * Income, GST and product figures all start from the same bills. Old bills
+   * saved without items are in the revenue, but in no product.
    */
   async getBusinessReport(
     companyId: string,
@@ -82,12 +83,31 @@ export class ReportsService {
       this.prisma.$queryRaw<
         { day: string; category: string; amount: number }[]
       >`
-        SELECT ${indiaDay(Prisma.sql`e."date"`)} AS day,
-               e."categoryName" AS category, SUM(e."amount")::float8 AS amount
-        FROM "expenses" e
-        WHERE e."companyId" = ${companyId}
-          AND e."status" IN ('APPROVED', 'PAID')
-          AND ${inBoth(Prisma.sql`e."date"`)}
+        SELECT day, category, SUM(amount)::float8 AS amount
+        FROM (
+          SELECT ${indiaDay(Prisma.sql`e."date"`)} AS day,
+                 e."categoryName" AS category, e."amount"
+          FROM "expenses" e
+          WHERE e."companyId" = ${companyId}
+            AND e."status" IN ('APPROVED', 'PAID')
+            AND ${inBoth(Prisma.sql`e."date"`)}
+          UNION ALL
+          -- Cash put into the box is not spent yet, so OUT only
+          SELECT ${indiaDay(Prisma.sql`t."txnDate"`)}, 'Petty cash', t."amount"
+          FROM "petty_cash_transactions" t
+          WHERE t."companyId" = ${companyId}
+            AND t."direction" = 'OUT'
+            AND ${inBoth(Prisma.sql`t."txnDate"`)}
+          UNION ALL
+          -- An advance is pay given early: it counts when a salary returns it
+          SELECT to_char(s."paidOn", 'YYYY-MM-DD'), 'Salary',
+                 s."amount" + COALESCE((
+                   SELECT SUM(c."amount") FROM "salary_advance_cuts" c
+                   WHERE c."paymentId" = s."id"), 0)
+          FROM "salary_payments" s
+          WHERE s."companyId" = ${companyId}
+            AND s."paidOn" BETWEEN ${prevFrom}::date AND ${to}::date
+        ) spent
         GROUP BY 1, 2`,
 
       this.prisma.$queryRaw<Compared[]>`

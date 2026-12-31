@@ -46,7 +46,7 @@ export interface BusinessReport {
   period: { from: string; to: string; days: number };
   kpis: {
     revenue: Compared; // before GST
-    profit: Compared; // revenue - approved and paid expenses
+    profit: Compared; // revenue - expenses, petty cash and salaries
     bills: Compared;
     customers: Compared;
     deliveries: Compared;
@@ -77,7 +77,7 @@ export interface BusinessReport {
   }[];
   delivery: { status: DeliveryReportStatus; count: number }[];
   income: { category: string; amount: number }[];
-  expense: { category: string; amount: number }[];
+  expense: { category: string; amount: number }[]; // with 'Petty cash' and 'Salary'
   gst: {
     rates: GstRateRow[];
     // GST bills only, split by whether the customer has a GST number
