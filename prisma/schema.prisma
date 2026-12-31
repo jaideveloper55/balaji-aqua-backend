@@ -127,6 +127,7 @@ model Company {
   productionBatches ProductionBatch[]
   qualityChecks     QualityCheck[]
   jarEntries            JarEntry[]
+  employees             Employee[]
 
   @@map("companies")
 }
@@ -1458,4 +1459,260 @@ model JarEntry {
   @@index([companyId, date])
   @@index([customerId, date])
   @@map("jar_entries")
+}
+
+// ─── HR ──────────────────────────────────────────────────────────────────────
+// Workers, their attendance and their pay. A worker is not an app login; that is User.
+// Rules and calculations: src/hr. Amounts are whole rupees unless they are Decimal.
+
+enum WorkType {
+  FULL_TIME
+  PART_TIME
+  CONTRACT
+  DAILY_WAGE
+}
+
+enum PayType {
+  MONTHLY
+  DAILY
+}
+
+model Employee {
+  id   String @id @default(cuid())
+  seq  Int // per-company running number; 1 shows as "EMP-001"
+  name String
+
+  phone    String // 10 digits
+  altPhone String?
+  email    String?
+  address  String?
+
+  fatherName String? // or spouse
+  dob        DateTime? @db.Date
+  gender     Gender?
+  bloodGroup String?
+
+  emergencyName     String?
+  emergencyRelation String?
+  emergencyPhone    String?
+
+  job         String // one of JOBS in hr.constants.ts; it decides the department
+  designation String? // job title; null = same as the job
+  workType    WorkType  @default(FULL_TIME)
+  joinedOn    DateTime  @db.Date
+  leftOn      DateTime? @db.Date // last working day; null while they work here
+  vehicle     String? // drivers only
+
+  payType    PayType @default(MONTHLY)
+  payRate    Decimal @db.Decimal(12, 2) // ₹ a month, or ₹ a day
+  hra        Decimal @default(0) @db.Decimal(12, 2) // ₹ a month, like the next two
+  conveyance Decimal @default(0) @db.Decimal(12, 2)
+  food       Decimal @default(0) @db.Decimal(12, 2)
+  pf         Boolean @default(false) // cut provident fund
+
+  bankAccount String?
+  ifsc        String?
+  upiId       String?
+
+  aadhaar        String?
+  pan            String?
+  licence        String?
+  licenceExpiry  DateTime? @db.Date
+  policeVerified Boolean   @default(false)
+
+  leaveBalance Int @default(0) // paid leave days left; below 0 = took too many
+
+  marks       AttendanceMark[]
+  leaves      LeaveRequest[]
+  overtime    OvertimeEntry[]
+  advances    SalaryAdvance[]
+  adjustments SalaryAdjustment[]
+  payments    SalaryPayment[]
+
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, seq])
+  @@unique([companyId, phone])
+  @@map("employees")
+}
+
+enum AttendanceStatus {
+  PRESENT
+  HALF_DAY
+  LEAVE
+  ABSENT
+}
+
+// One worker on one day. No row = not marked yet.
+model AttendanceMark {
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime @db.Date // India calendar day
+
+  status   AttendanceStatus
+  checkIn  String? // "09:05"; only when they came
+  checkOut String? // null = stayed to the end of the shift
+  note     String?
+
+  companyId  String
+  markedById String? // who saved it last
+  updatedAt  DateTime @updatedAt
+
+  @@id([employeeId, date])
+  @@index([companyId, date])
+  @@map("attendance_marks")
+}
+
+enum LeaveType {
+  CASUAL
+  SICK
+  UNPAID
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model LeaveRequest {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  type     LeaveType
+  fromDate DateTime    @db.Date
+  toDate   DateTime    @db.Date
+  reason   String
+  status   LeaveStatus @default(PENDING)
+  usedDays Int         @default(0) // taken from leaveBalance on approval; undo gives them back
+
+  companyId   String
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId, status, fromDate])
+  @@index([employeeId, fromDate])
+  @@map("leave_requests")
+}
+
+enum OvertimeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID // set by paying the salary, never by hand
+}
+
+model OvertimeEntry {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  date       DateTime       @db.Date
+  hours      Decimal        @db.Decimal(4, 2)
+  reason     String
+  status     OvertimeStatus @default(PENDING)
+  hourlyRate Int? // ₹ it was paid at; null until then, so a raise still counts
+
+  companyId   String
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId, date])
+  @@index([employeeId, date])
+  @@map("overtime_entries")
+}
+
+enum AdvanceType {
+  SALARY // part of the salary taken early, cut in full from one salary
+  LOAN // cut a little from each salary
+}
+
+model SalaryAdvance {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  type       AdvanceType
+  amount     Int
+  monthly    Int // cut from each salary; the full amount for a salary advance
+  startMonth String // "2026-12", the first salary it is cut from
+  givenOn    DateTime    @db.Date
+  reason     String? // always there for a loan
+
+  cuts SalaryAdvanceCut[]
+
+  companyId   String
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([companyId])
+  @@index([employeeId])
+  @@map("salary_advances")
+}
+
+// Bonus or cut for one month only.
+model SalaryAdjustment {
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  month      String // "2026-12"
+
+  bonus Int    @default(0)
+  cut   Int    @default(0)
+  note  String // shows on the payslip
+
+  companyId String
+  updatedAt DateTime @updatedAt
+
+  @@id([employeeId, month])
+  @@map("salary_adjustments")
+}
+
+enum SalaryPaymentMode {
+  BANK
+  UPI
+  CASH
+  CHEQUE
+}
+
+// One worker's pay for one month, already given. No row = not paid yet.
+model SalaryPayment {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  month      String // "2026-12"
+
+  amount Int
+  mode   SalaryPaymentMode
+  paidOn DateTime          @db.Date
+  slip   Json // the payslip as it was that day; later changes never touch it
+
+  cuts SalaryAdvanceCut[]
+
+  companyId   String
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@unique([employeeId, month])
+  @@index([companyId, month])
+  @@map("salary_payments")
+}
+
+// What one salary returned of an advance. Goes with the payment, so undoing it also undoes this.
+model SalaryAdvanceCut {
+  paymentId String
+  payment   SalaryPayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  advanceId String
+  advance   SalaryAdvance @relation(fields: [advanceId], references: [id], onDelete: Restrict)
+  amount    Int
+
+  @@id([paymentId, advanceId])
+  @@index([advanceId])
+  @@map("salary_advance_cuts")
 }

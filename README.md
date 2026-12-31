@@ -99,6 +99,38 @@ response details are in `/api/docs`.
 - Products and safe ranges are in `src/production/production.constants.ts`. Keep
   them in step with the frontend's `Production.constants.ts`.
 
+## Employees, attendance and salary
+
+The API behind the three HR pages. Super Admin only. All routes are under
+`/api/v1` and need the `X-Company-Id` header; full request and response details
+are in `/api/docs`.
+
+| Route | Use |
+| --- | --- |
+| `GET /employees` | All workers, with missing documents and today's leave; numbers masked |
+| `GET /employees/:id` | One worker with full bank and ID numbers, for the edit form |
+| `POST /employees`, `PATCH /employees/:id` | Add, edit, mark as left (`leftOn`), bring back (`leftOn: null`) |
+| `GET`, `POST /leaves`, `PATCH /leaves/:id/status` | Leave: list, ask, approve, reject, undo |
+| `GET /attendance?month=2026-12` | Each worker's totals and daily marks |
+| `PUT /attendance` | Mark one or many workers for a day; `mark: null` removes it |
+| `GET`, `POST /attendance/overtime`, `PATCH /attendance/overtime/:id/status` | Extra hours: list by month, add, approve, reject, undo |
+| `GET /salary?month=2026-12` | Each worker's payslip and payment |
+| `PUT /salary/adjustments` | Bonus or cut for one month; both 0 removes it |
+| `POST /salary/payments`, `DELETE /salary/payments/:id` | Mark as paid, mark as not paid |
+| `GET`, `POST /salary/advances`, `DELETE /salary/advances/:id` | Advances and loans |
+| `GET /salary/advances/preview` | How much of an advance one salary can return |
+
+- Pay is worked out on every read. Paying a month saves the payslip, and later
+  changes do not touch it. Mark it as not paid to work it out again.
+- Send the `net` the user saw as `amount` when paying. If the pay has changed
+  since, the answer is 409 and nobody is saved.
+- Approving a leave marks its working days in Attendance and takes them from
+  `leaveBalance`. Undo gives both back.
+- A half day or absence on a Sunday or holiday never cuts a monthly salary.
+- Pay rules are in `src/hr/pay-math.ts`; shift, holidays and rates in
+  `src/hr/hr.constants.ts`. Keep both in step with the frontend, and add the
+  holidays of every new year.
+
 ## Customer dues in receipts and day closing
 
 `GET /api/v1/billing/day-closing?date=2026-11-24` returns the billing summary

@@ -28,7 +28,9 @@ import { DeliveryRoutesModule } from './delivery-routes/delivery-routes.module';
 import { ProductionModule } from './production/production.module';
 import { JarTrackingModule } from './jar-tracking/jar-tracking.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { HrModule } from './hr/hr.module';
 import { MobileModule } from './mobile/mobile.module';
+import { ReportsModule } from './reports/reports.module';
 import { UamModule } from './uam/uam.module';
 
 @Module({
@@ -66,6 +68,8 @@ import { UamModule } from './uam/uam.module';
     PettyCashModule,
     NotificationsModule,
     DashboardModule,
+    ReportsModule,
+    HrModule,
     UamModule,
     MobileModule,
   ],
