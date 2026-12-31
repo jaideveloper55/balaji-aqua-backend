@@ -448,4 +448,60 @@ const url = process.env.TEST_DATABASE_URL;
     await billing.deleteInvoice(bill.id, t.c, t.u);
     expect([await t.stock(), await t.stock(sleeve.id)]).toEqual([110, 700]);
   });
+
+  describe('reprinting a saved bill', () => {
+    const checkout = async (
+      t: Awaited<ReturnType<typeof setup>>,
+      amountPaid: number,
+      extraPayment?: number,
+    ) => {
+      await cart.addItem({ productId: t.box.id, quantity: 1 }, t.u, t.c);
+      await cart.updateSettings({ customerId: t.customer.id }, t.u, t.c);
+      return cart.checkout(
+        { paymentMode: PaymentMode.CASH, amountPaid, extraPayment },
+        t.u,
+        t.c,
+      );
+    };
+
+    it('shows the same dues as the first receipt, even after later bills', async () => {
+      const t = await setup(500);
+      const first = await checkout(t, 40);
+      const second = await checkout(t, 100, 250);
+      expect(first.customerBalance).toMatchObject({
+        previousOutstanding: 500,
+        remainingOutstanding: 560,
+      });
+      expect(second.customerBalance).toMatchObject({
+        previousOutstanding: 560,
+        paidTowardPrevious: 250,
+        totalReceived: 350,
+        remainingOutstanding: 310,
+      });
+      await t.sell(3);
+      await t.pay(75);
+
+      const reopened = await billing.findInvoiceById(second.invoice.id, t.c);
+      expect(reopened.customerBalance).toEqual(second.customerBalance);
+      const older = await billing.findInvoiceById(first.invoice.id, t.c);
+      expect(older.customerBalance?.previousOutstanding).toBe(500);
+    });
+
+    it('covers event bills and leaves cancelled bills without dues', async () => {
+      const t = await setup(500);
+      const event = await t.event();
+      const bill = await db.invoice.findUniqueOrThrow({
+        where: { eventOrderId: event.id },
+      });
+      expect(
+        (await billing.findInvoiceById(bill.id, t.c)).customerBalance,
+      ).toMatchObject({ previousOutstanding: 500, remainingOutstanding: 1500 });
+
+      const sale = await t.sell(1);
+      await billing.cancelInvoice(sale.id, t.c, t.u);
+      expect(
+        (await billing.findInvoiceById(sale.id, t.c)).customerBalance,
+      ).toBeNull();
+    });
+  });
 });

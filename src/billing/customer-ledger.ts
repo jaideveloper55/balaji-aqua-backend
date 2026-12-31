@@ -172,3 +172,70 @@ export async function splitCombinedExtraPayments(
 export function extraPaymentDescription(invoiceNumber?: string) {
   return `Extra payment against ${invoiceNumber ?? 'opening balance'}`;
 }
+
+/** Checkout saves the bill and its extra payment in one 30 second transaction. */
+const CHECKOUT_WINDOW_MS = 30_000;
+
+/**
+ * Account dues for reprinting a saved bill, as they stood when it was made.
+ * Same shape as checkout's `customerBalance`. Later bills and payments on other
+ * bills are left out. Null for walk-ins and bills without a ledger entry.
+ */
+export async function getReceiptBalance(
+  db: Prisma.TransactionClient,
+  invoice: {
+    companyId: string;
+    customerId: string | null;
+    invoiceNumber: string;
+    invoiceDate: Date;
+    totalAmount: number;
+    paidAmount: number;
+    balanceDue: number;
+  },
+) {
+  const { companyId, customerId } = invoice;
+  if (!customerId) return null;
+
+  const entry = await db.customerLedger.findFirst({
+    where: {
+      companyId,
+      customerId,
+      entryType: 'INVOICE',
+      referenceNo: invoice.invoiceNumber,
+    },
+  });
+  if (!entry) return null;
+
+  // Money taken with this bill for older dues is saved against those older
+  // bills, so find it by the checkout it was entered in.
+  const extra = await db.customerLedger.aggregate({
+    where: {
+      companyId,
+      customerId,
+      entryType: 'PAYMENT',
+      description: { startsWith: 'Extra payment' },
+      entryDate: entry.entryDate,
+      createdAt: {
+        gte: entry.createdAt,
+        lte: new Date(entry.createdAt.getTime() + CHECKOUT_WINDOW_MS),
+      },
+    },
+    _sum: { creditAmount: true },
+  });
+
+  const money = (value: number) => Number(value.toFixed(2));
+  const previousOutstanding = money(entry.balance - entry.debitAmount);
+  const paidTowardPrevious = money(extra._sum.creditAmount ?? 0);
+
+  return {
+    previousOutstanding,
+    currentInvoiceAmount: invoice.totalAmount,
+    paidForCurrentInvoice: invoice.paidAmount,
+    paidTowardPrevious,
+    totalReceived: money(invoice.paidAmount + paidTowardPrevious),
+    remainingOutstanding: money(
+      previousOutstanding + invoice.balanceDue - paidTowardPrevious,
+    ),
+    effectiveDate: invoice.invoiceDate,
+  };
+}

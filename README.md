@@ -138,6 +138,10 @@ walk-ins): `previousOutstanding`, `currentInvoiceAmount`, `paidForCurrentInvoice
 Use these values for the receipt's account summary. The invoice's `balanceDue`
 describes only that invoice and can be zero while the customer still owes money.
 
+`GET /api/v1/billing/invoices/:id` returns the same `customerBalance` for a saved
+bill, as it stood when the bill was made, so a reprint matches the first receipt.
+It is null for walk-ins, cancelled bills and bills without a ledger entry.
+
 Frontend integration: load the day-closing endpoint when opening or refreshing
 the report. Map the two balance columns directly to `oldBalance` and `newBalance`.
 Use labels **Opening due** and **Closing due**, with helpers “Before this period”

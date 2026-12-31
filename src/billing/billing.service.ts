@@ -34,6 +34,7 @@ import { InventoryService } from 'src/inventory/Inventory.service';
 import { resolveInvoiceDate } from './invoice-date';
 import {
   createDatedLedgerEntry,
+  getReceiptBalance,
   rebuildCustomerLedger,
   splitCombinedExtraPayments,
 } from './customer-ledger';
@@ -674,7 +675,12 @@ export class BillingService {
 
     if (!invoice) throw new NotFoundException('Invoice not found');
 
-    return invoice;
+    const customerBalance =
+      invoice.status === InvoiceStatus.CANCELLED
+        ? null
+        : await getReceiptBalance(this.prisma, invoice);
+
+    return { ...invoice, customerBalance };
   }
 
   // 4. CANCEL INVOICE
